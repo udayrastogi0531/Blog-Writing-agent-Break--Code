@@ -21,6 +21,13 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage, BaseMessage
 from dotenv import load_dotenv
 
+from bwa_utils import (
+    resolve_safe_path,
+    safe_image_filename,
+    safe_slug as _safe_slug,
+    strip_env_val as _strip_env_val,
+)
+
 # Load .env — override=False keeps real env vars ahead of file values.
 # strip_whitespace is handled manually so quotes around values don't break keys.
 load_dotenv(override=False)
@@ -51,10 +58,6 @@ _MAX_COMPLETION_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "1800"))
 _rate_lock = threading.Lock()
 _token_history: deque[tuple[float, int]] = deque()
 _node_token_stats: dict[str, dict[str, int]] = {}
-
-
-def _strip_env_val(val: Optional[str]) -> str:
-    return (val or "").strip().strip('"').strip("'")
 
 
 def _truncate(text: Optional[str], max_chars: int) -> str:
@@ -933,16 +936,6 @@ def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
 
 
 # -------------------------------------------------------
-# Slug helper
-# -------------------------------------------------------
-def _safe_slug(title: str) -> str:
-    s = title.strip().lower()
-    s = re.sub(r"[^a-z0-9 _-]+", "", s)
-    s = re.sub(r"\s+", "_", s).strip("_")
-    return s or "blog"
-
-
-# -------------------------------------------------------
 # generate_and_place_images
 # -------------------------------------------------------
 def generate_and_place_images(state: State) -> dict:
@@ -954,7 +947,7 @@ def generate_and_place_images(state: State) -> dict:
 
     if not image_specs:
         filename = f"{_safe_slug(plan.blog_title)}.md"
-        Path(filename).write_text(md, encoding="utf-8")
+        resolve_safe_path(Path("."), filename).write_text(md, encoding="utf-8")
         return {"final": md}
 
     images_dir = Path("images")
@@ -962,8 +955,8 @@ def generate_and_place_images(state: State) -> dict:
 
     for spec in image_specs:
         placeholder = spec["placeholder"]
-        filename = spec["filename"]
-        out_path = images_dir / filename
+        filename = safe_image_filename(spec.get("filename", ""))
+        out_path = resolve_safe_path(images_dir, filename)
 
         if out_path.exists():
             print(f"[generate_and_place_images] Reusing existing image: {out_path}")
@@ -987,7 +980,7 @@ def generate_and_place_images(state: State) -> dict:
         md = md.replace(placeholder, img_md)
 
     filename = f"{_safe_slug(plan.blog_title)}.md"
-    Path(filename).write_text(md, encoding="utf-8")
+    resolve_safe_path(Path("."), filename).write_text(md, encoding="utf-8")
     return {"final": md}
 
 

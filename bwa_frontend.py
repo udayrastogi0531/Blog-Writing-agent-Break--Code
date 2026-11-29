@@ -16,16 +16,12 @@ import streamlit as st
 # Import your compiled LangGraph app
 # -----------------------------
 from bwa_backend import app
+from bwa_utils import safe_slug
 
 
 # -----------------------------
 # Helpers
 # -----------------------------
-def safe_slug(title: str) -> str:
-    s = title.strip().lower()
-    s = re.sub(r"[^a-z0-9 _-]+", "", s)
-    s = re.sub(r"\s+", "_", s).strip("_")
-    return s or "blog"
 
 
 def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:

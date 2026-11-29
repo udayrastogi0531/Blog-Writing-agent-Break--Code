@@ -431,12 +431,32 @@ If needs_research=true:
 """
 
 
+def validate_run_inputs(topic: str, as_of: Optional[str]) -> tuple[str, str]:
+    """Validate and normalize topic and ISO as_of date before graph execution."""
+    clean_topic = re.sub(r"\s+", " ", (topic or "")).strip()
+    if not clean_topic:
+        raise ValidationError("Topic must be a non-empty string.")
+    if len(clean_topic) > 500:
+        raise ValidationError("Topic is too long (maximum 500 characters).")
+
+    clean_as_of = (as_of or "").strip() or date.today().isoformat()
+    try:
+        date.fromisoformat(clean_as_of)
+    except ValueError as exc:
+        raise ValidationError(
+            f"Invalid as_of date {clean_as_of!r}. Expected ISO format YYYY-MM-DD."
+        ) from exc
+
+    return clean_topic, clean_as_of
+
+
 def router_node(state: State) -> dict:
+    clean_topic, clean_as_of = validate_run_inputs(state.get("topic", ""), state.get("as_of", ""))
     decision = _invoke_structured(
         RouterDecision,
         [
             SystemMessage(content=ROUTER_SYSTEM),
-            HumanMessage(content=f"Topic: {state['topic']}\nAs-of date: {state['as_of']}"),
+            HumanMessage(content=f"Topic: {clean_topic}\nAs-of date: {clean_as_of}"),
         ],
         node_name="router",
         expected_output_tokens=220,
@@ -452,6 +472,8 @@ def router_node(state: State) -> dict:
     capped_queries = [q.strip() for q in (decision.queries or []) if q.strip()][:MAX_RESEARCH_QUERIES]
 
     return {
+        "topic": clean_topic,
+        "as_of": clean_as_of,
         "needs_research": decision.needs_research,
         "mode": decision.mode,
         "queries": capped_queries,

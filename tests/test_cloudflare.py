@@ -60,3 +60,43 @@ def test_generate_and_place_images_aligns_jpeg_extension(monkeypatch, tmp_path):
     res = generate_and_place_images(state)
     assert (img_dir / "arch_flow.jpg").exists()
     assert "images/arch_flow.jpg" in res["final"]
+
+
+def test_cloudflare_retries_on_503_then_succeeds(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok")
+    monkeypatch.setattr("bwa_backend.time.sleep", lambda *_: None)
+
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * 50).decode()
+    calls = {"n": 0}
+
+    def fake_post(url, json, headers, timeout):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return SimpleNamespace(ok=False, status_code=503, text="Service Unavailable")
+        return SimpleNamespace(
+            ok=True,
+            status_code=200,
+            json=lambda: {"success": True, "result": {"image": png_b64}},
+        )
+
+    monkeypatch.setattr("bwa_backend.requests.post", fake_post)
+    out = _cloudflare_generate_image_bytes("diagram")
+    assert calls["n"] == 2
+    assert out.startswith(b"\x89PNG")
+
+
+def test_cloudflare_does_not_retry_401_and_hides_token(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "super_secret_token_999")
+    calls = {"n": 0}
+
+    def fake_post(url, json, headers, timeout):
+        calls["n"] += 1
+        return SimpleNamespace(ok=False, status_code=401, text="Unauthorized")
+
+    monkeypatch.setattr("bwa_backend.requests.post", fake_post)
+    with pytest.raises(ProviderError) as exc_info:
+        _cloudflare_generate_image_bytes("diagram")
+    assert calls["n"] == 1
+    assert "super_secret_token_999" not in str(exc_info.value)

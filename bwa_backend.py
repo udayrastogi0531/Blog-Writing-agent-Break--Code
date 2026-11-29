@@ -1138,12 +1138,15 @@ def _detect_image_extension(img_bytes: bytes) -> Optional[str]:
     return None
 
 
+_CF_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
 def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
     """
     Generate an image via Cloudflare Workers AI (FLUX.1 schnell).
 
     Returns raw PNG/JPEG/WebP bytes.
-    Raises RuntimeError with a descriptive message on any failure.
+    Raises ConfigurationError/ProviderError with a descriptive message on failure.
     Does NOT log API credentials.
     """
     account_id = _strip_env_val(os.getenv("CLOUDFLARE_ACCOUNT_ID"))
@@ -1168,16 +1171,43 @@ def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
         "steps": 4,              # 1-8; 4 is the default and fast
     }
 
-    try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=_CF_TIMEOUT)
-    except requests.exceptions.Timeout:
-        raise ProviderError(
-            "cloudflare",
-            f"Image generation timed out after {_CF_TIMEOUT}s. Check your network or try again.",
-        )
-    except requests.exceptions.RequestException as exc:
-        raise ProviderError("cloudflare", f"Request error: {exc}") from exc
+    max_attempts = 3
+    resp: Optional[requests.Response] = None
+    for attempt in range(max_attempts):
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=_CF_TIMEOUT)
+        except requests.exceptions.Timeout as exc:
+            if attempt < max_attempts - 1:
+                wait_s = 1.5 * (attempt + 1)
+                logger.warning("Cloudflare timeout; retrying in %.1fs (%d/%d)", wait_s, attempt + 1, max_attempts)
+                time.sleep(wait_s)
+                continue
+            raise ProviderError(
+                "cloudflare",
+                f"Image generation timed out after {_CF_TIMEOUT}s. Check your network or try again.",
+            ) from exc
+        except requests.exceptions.RequestException as exc:
+            if attempt < max_attempts - 1:
+                wait_s = 1.5 * (attempt + 1)
+                logger.warning("Cloudflare request error; retrying in %.1fs (%d/%d)", wait_s, attempt + 1, max_attempts)
+                time.sleep(wait_s)
+                continue
+            raise ProviderError("cloudflare", f"Request error: {exc}") from exc
 
+        if resp.status_code in _CF_RETRYABLE_STATUS and attempt < max_attempts - 1:
+            wait_s = 1.5 * (attempt + 1)
+            logger.warning(
+                "Cloudflare transient HTTP %d; retrying in %.1fs (%d/%d)",
+                resp.status_code,
+                wait_s,
+                attempt + 1,
+                max_attempts,
+            )
+            time.sleep(wait_s)
+            continue
+        break
+
+    assert resp is not None
     if not resp.ok:
         raise ProviderError(
             "cloudflare",

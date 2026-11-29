@@ -119,3 +119,12 @@ def test_compute_markdown_stats():
     assert stats["sections"] == 2
     assert stats["words"] >= 252
     assert stats["reading_minutes"] == 2
+
+
+def test_list_past_blogs_excludes_readme(monkeypatch, tmp_path):
+    (tmp_path / "README.md").write_text("# Readme", encoding="utf-8")
+    (tmp_path / "first_post.md").write_text("# First Post", encoding="utf-8")
+    monkeypatch.setenv("BWA_OUTPUT_DIR", str(tmp_path))
+
+    found = bwa_frontend.list_past_blogs()
+    assert [p.name for p in found] == ["first_post.md"]

@@ -296,6 +296,7 @@ def render_app() -> None:
             st.caption("No saved blogs found (*.md in output folder).")
             selected_md_file = None
         else:
+            blog_filter = st.text_input("Filter past blogs", value="", placeholder="Search title or filename...").strip().lower()
             options: List[str] = []
             file_by_label: Dict[str, Path] = {}
             for p in past_files[:50]:
@@ -305,25 +306,34 @@ def render_app() -> None:
                 except Exception:
                     title = p.stem
                 label = f"{title}  ·  {p.name}"
+                if blog_filter and blog_filter not in label.lower():
+                    continue
                 options.append(label)
                 file_by_label[label] = p
 
-            selected_label = st.radio(
-                "Select a blog to load",
-                options=options,
-                index=0,
-                label_visibility="collapsed",
-            )
-            selected_md_file = file_by_label.get(selected_label)
+            if not options:
+                st.caption("No matching blogs found.")
+                selected_md_file = None
+            else:
+                selected_label = st.radio(
+                    "Select a blog to load",
+                    options=options,
+                    index=0,
+                    label_visibility="collapsed",
+                )
+                selected_md_file = file_by_label.get(selected_label)
 
-            if st.button("📂 Load selected blog"):
-                if selected_md_file:
-                    loaded = build_loaded_blog_state(selected_md_file)
-                    st.session_state["last_out"] = loaded
-                    st.session_state["topic_prefill"] = extract_title_from_md(
-                        loaded["final"], selected_md_file.stem
-                    )
-                    st.caption(f"Loaded `{selected_md_file.name}`")
+                if st.button("📂 Load selected blog"):
+                    if selected_md_file:
+                        try:
+                            loaded = build_loaded_blog_state(selected_md_file)
+                            st.session_state["last_out"] = loaded
+                            st.session_state["topic_prefill"] = extract_title_from_md(
+                                loaded["final"], selected_md_file.stem
+                            )
+                            st.caption(f"Loaded `{selected_md_file.name}`")
+                        except Exception as load_err:
+                            st.error(f"Could not load `{selected_md_file.name}`: {load_err}")
 
     if "last_out" not in st.session_state:
         st.session_state["last_out"] = None

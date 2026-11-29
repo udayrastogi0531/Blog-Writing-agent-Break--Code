@@ -1,29 +1,26 @@
-# ============================================================
-# Blog Writing Agent — Python Dependencies
-# ============================================================
-# Install with: pip install -r requirements.txt
+# Blog Writing Agent — dependencies
+# Install: pip install -r requirements.txt
 
-# ── LangGraph & LangChain core ─────────────────────────────
-langgraph>=0.3
-langchain>=0.3
-langchain-core>=1.6
-langchain-openai>=0.3        # ChatOpenAI — used in bwa_backend.py & notebooks 2-5
-langchain-groq>=1.1          # ChatGroq   — used in notebook 1 (1_bwa_basic.ipynb)
-langchain-community>=0.3     # TavilySearchResults
+# LangChain / LangGraph core (LangGraph 1.2.x / LangChain 1.x compatible)
+langchain-core>=1.0.0,<2.0.0
+langgraph>=1.2.0,<2.0.0
+langchain-community>=0.4.0,<1.0.0
 
-# ── Pydantic (structured output schemas) ───────────────────
-pydantic>=2.0
+# LLM provider — Groq
+langchain-groq>=1.1.0,<2.0.0
 
-# ── Environment variable loading ──────────────────────────
-python-dotenv>=1.0
+# Web search — Tavily
+tavily-python>=0.5.0
 
-# ── Streamlit frontend ────────────────────────────────────
-streamlit>=1.40
-pandas>=2.0
+# HTTP client (Cloudflare REST API calls)
+requests>=2.31.0
 
-# ── Web research (optional — required for research modes) ──
-tavily-python>=0.5
+# Environment variable loading
+python-dotenv>=1.0.0
 
-# ── Google Gemini image generation (optional) ─────────────
-# Uncomment if you want AI-generated images in your blogs:
-# google-genai>=1.0
+# Data validation
+pydantic>=2.0.0
+
+# Frontend
+streamlit>=1.35.0
+pandas>=2.0.0

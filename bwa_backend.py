@@ -1,28 +1,234 @@
 from __future__ import annotations
 
+import base64
 import operator
 import os
 import re
+import threading
+import time
+from collections import deque
 from datetime import date, timedelta
 from pathlib import Path
-from typing import TypedDict, List, Optional, Literal, Annotated
+from typing import TypedDict, List, Optional, Literal, Annotated, Any
 
+import requests
 from pydantic import BaseModel, Field
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
 
-from langchain_openai import ChatOpenAI
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_groq import ChatGroq
+from langchain_core.messages import SystemMessage, HumanMessage, BaseMessage
 from dotenv import load_dotenv
 
-load_dotenv()
+# Load .env — override=False keeps real env vars ahead of file values.
+# strip_whitespace is handled manually so quotes around values don't break keys.
+load_dotenv(override=False)
+
 
 # ============================================================
-# Blog Writer (Router → (Research?) → Orchestrator → Workers → ReducerWithImages)
-# Patches image capability using your 3-node reducer flow:
-#   merge_content -> decide_images -> generate_and_place_images
+# Blog Writer: Router → (Research?) → Orchestrator → Workers → ReducerWithImages
+# Providers: Groq (text) | Tavily (search) | Cloudflare FLUX (images)
 # ============================================================
+
+
+# -----------------------------
+# 0) Token & Rate-Limit Controls (Free-tier Groq friendly)
+# -----------------------------
+MAX_RESEARCH_QUERIES = 4
+MAX_TAVILY_RESULTS_PER_QUERY = 4
+MAX_UNIQUE_RAW_RESULTS = 10
+MAX_RAW_SNIPPET_CHARS = 280
+MAX_RAW_TITLE_CHARS = 120
+MAX_EVIDENCE_ITEMS = 10
+MAX_EVIDENCE_SNIPPET_CHARS = 200
+MAX_WORKER_EVIDENCE_ITEMS = 4
+MAX_PROMPT_CHARS = 16000  # ~4000 tokens hard ceiling per LLM call (well below 7000 TPM)
+
+# Sliding-window TPM limiter (conservative 5800 TPM budget for free-tier 7000-8000 TPM limits)
+_TPM_BUDGET = int(os.getenv("GROQ_TPM_BUDGET", "5800"))
+_MAX_COMPLETION_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "1800"))
+_rate_lock = threading.Lock()
+_token_history: deque[tuple[float, int]] = deque()
+_node_token_stats: dict[str, dict[str, int]] = {}
+
+
+def _strip_env_val(val: Optional[str]) -> str:
+    return (val or "").strip().strip('"').strip("'")
+
+
+def _truncate(text: Optional[str], max_chars: int) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"\s+", " ", str(text)).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _estimate_tokens(text: str) -> int:
+    # Conservative ~3.5 chars/token estimate so we never underestimate token usage
+    return max(1, (len(text) + 2) // 3)
+
+
+def _messages_char_len(messages: List[BaseMessage]) -> int:
+    return sum(len(str(getattr(m, "content", ""))) for m in messages)
+
+
+def _enforce_input_limit(messages: List[BaseMessage], node_name: str, max_chars: int = MAX_PROMPT_CHARS) -> List[BaseMessage]:
+    """
+    Ensure total message characters stay below max_chars before calling Groq.
+    Truncates the HumanMessage body cleanly if needed, or raises ValueError if
+    system prompt alone exceeds the budget.
+    """
+    total_chars = _messages_char_len(messages)
+    if total_chars <= max_chars:
+        return messages
+
+    sys_chars = sum(len(str(m.content)) for m in messages if isinstance(m, SystemMessage))
+    if sys_chars >= max_chars:
+        raise ValueError(
+            f"[{node_name}] System prompt alone ({sys_chars} chars) exceeds MAX_PROMPT_CHARS ({max_chars})."
+        )
+
+    remaining = max_chars - sys_chars - 64
+    trimmed: List[BaseMessage] = []
+    for m in messages:
+        if isinstance(m, HumanMessage) and len(str(m.content)) > remaining:
+            trimmed.append(HumanMessage(content=_truncate(str(m.content), max(200, remaining))))
+            remaining = 0
+        else:
+            trimmed.append(m)
+            if isinstance(m, HumanMessage):
+                remaining = max(0, remaining - len(str(m.content)))
+    return trimmed
+
+
+def _wait_for_tpm_budget(est_tokens: int) -> None:
+    """
+    Thread-safe sliding-window rate pacer so parallel workers or back-to-back nodes
+    do not burst past Groq's free-tier TPM limit.
+    """
+    with _rate_lock:
+        while True:
+            now = time.monotonic()
+            # Drop entries older than 62s
+            while _token_history and now - _token_history[0][0] > 62.0:
+                _token_history.popleft()
+
+            used = sum(tok for _, tok in _token_history)
+            if used + est_tokens <= _TPM_BUDGET or not _token_history:
+                _token_history.append((now, est_tokens))
+                return
+
+            oldest_ts = _token_history[0][0]
+            sleep_s = max(0.5, min(62.0 - (now - oldest_ts) + 0.25, 15.0))
+            time.sleep(sleep_s)
+
+
+def _extract_retry_after_seconds(err_text: str, attempt: int) -> float:
+    m = re.search(r"try again in (\d+(?:\.\d+)?)\s*(ms|s)", err_text, re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        if m.group(2).lower() == "ms":
+            val /= 1000.0
+        return min(max(val + 0.5, 1.0), 65.0)
+    return min(2.0 ** (attempt + 1), 30.0)
+
+
+def _invoke_groq(runnable: Any, messages: List[BaseMessage], node_name: str, expected_output_tokens: int = 600) -> Any:
+    """
+    Invoke a Groq LLM or structured-output runnable with:
+    1) Hard input-size enforcement
+    2) Sliding-window TPM pacing
+    3) Clear handling & bounded retries on transient rate limits (429 / 413 TPM)
+    """
+    safe_messages = _enforce_input_limit(messages, node_name=node_name)
+    total_chars = _messages_char_len(safe_messages)
+    est_in_tokens = _estimate_tokens(
+        "\n".join(str(getattr(m, "content", "")) for m in safe_messages)
+    )
+    est_total = est_in_tokens + min(expected_output_tokens, _MAX_COMPLETION_TOKENS)
+    _node_token_stats[node_name] = {
+        "input_chars": total_chars,
+        "est_input_tokens": est_in_tokens,
+    }
+    print(f"[{node_name}] input_chars={total_chars}, est_input_tokens~={est_in_tokens}")
+
+    max_attempts = 4
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_attempts):
+        _wait_for_tpm_budget(est_total)
+        try:
+            return runnable.invoke(safe_messages)
+        except Exception as exc:
+            last_exc = exc
+            err_str = str(exc)
+            is_rate_limit = (
+                "429" in err_str
+                or "rate_limit" in err_str.lower()
+                or ("413" in err_str and "tokens per minute" in err_str.lower())
+            )
+            if is_rate_limit and attempt < max_attempts - 1:
+                # If request itself exceeded hard TPM cap even after pacing, don't loop if impossible
+                req_match = re.search(r"Requested[:\s]+(\d+)", err_str)
+                lim_match = re.search(r"limit[:\s]+(\d+)", err_str, re.IGNORECASE)
+                if req_match and lim_match and int(req_match.group(1)) > int(lim_match.group(1)):
+                    raise RuntimeError(
+                        f"[{node_name}] Request size ({req_match.group(1)} tokens) exceeds "
+                        f"Groq model TPM limit ({lim_match.group(1)}). Reduce prompt/input size."
+                    ) from exc
+                wait_s = _extract_retry_after_seconds(err_str, attempt)
+                print(f"[{node_name}] Groq rate limit hit; retrying in {wait_s:.1f}s (attempt {attempt + 1}/{max_attempts})")
+                time.sleep(wait_s)
+                continue
+            raise RuntimeError(f"[{node_name}] Groq call failed: {exc}") from exc
+
+    raise RuntimeError(f"[{node_name}] Groq call failed after {max_attempts} attempts: {last_exc}")
+
+
+def _invoke_structured(schema: type[BaseModel], messages: List[BaseMessage], node_name: str, expected_output_tokens: int = 600) -> Any:
+    """
+    Invoke Groq with structured output reliably across Groq model variants.
+    Tries native json_schema first, then function_calling, then json_mode + Pydantic validation
+    if Groq returns a 400 tool_use_failed / json_validate_failed error.
+    """
+    methods: List[dict[str, Any]] = [
+        {"method": "json_schema"},
+        {"method": "function_calling"},
+        {"method": "json_mode"},
+    ]
+    last_exc: Optional[Exception] = None
+    for idx, m_kwargs in enumerate(methods):
+        try:
+            structured = llm.with_structured_output(schema, **m_kwargs)
+            return _invoke_groq(
+                structured,
+                messages,
+                node_name=node_name,
+                expected_output_tokens=expected_output_tokens,
+            )
+        except Exception as exc:
+            last_exc = exc
+            err_str = str(exc)
+            is_schema_err = (
+                "tool_use_failed" in err_str
+                or "json_validate_failed" in err_str
+                or "OutputParserException" in err_str
+                or "validation error" in err_str.lower()
+                or "400" in err_str
+            )
+            if is_schema_err and idx < len(methods) - 1:
+                print(f"[{node_name}] Structured output ({m_kwargs['method']}) failed; trying fallback method...")
+                if methods[idx + 1]["method"] == "json_mode":
+                    schema_hint = f"\n\nReturn ONLY a valid JSON object matching schema {schema.__name__} with keys: {list(schema.model_fields.keys())}."
+                    messages = [
+                        SystemMessage(content=str(messages[0].content) + schema_hint),
+                        *messages[1:],
+                    ]
+                continue
+            raise
+    raise RuntimeError(f"[{node_name}] Structured output failed: {last_exc}")
 
 
 # -----------------------------
@@ -63,14 +269,14 @@ class RouterDecision(BaseModel):
     mode: Literal["closed_book", "hybrid", "open_book"]
     reason: str
     queries: List[str] = Field(default_factory=list)
-    max_results_per_query: int = Field(5)
+    max_results_per_query: int = Field(3)
 
 
 class EvidencePack(BaseModel):
     evidence: List[EvidenceItem] = Field(default_factory=list)
 
 
-# ---- Image planning schema (ported from your image flow) ----
+# ---- Image planning schema ----
 class ImageSpec(BaseModel):
     placeholder: str = Field(..., description="e.g. [[IMAGE_1]]")
     filename: str = Field(..., description="Save under images/, e.g. qkv_flow.png")
@@ -84,6 +290,7 @@ class ImageSpec(BaseModel):
 class GlobalImagePlan(BaseModel):
     md_with_placeholders: str
     images: List[ImageSpec] = Field(default_factory=list)
+
 
 class State(TypedDict):
     topic: str
@@ -111,34 +318,56 @@ class State(TypedDict):
 
 
 # -----------------------------
-# 2) LLM
+# 2) LLM — Groq
 # -----------------------------
-llm = ChatOpenAI(model="gpt-4.1-mini")
+# Default to openai/gpt-oss-120b:
+# - Supports native strict structured outputs in langchain_groq
+# - Available on this Groq account (131k context)
+# - Avoids environment-level llama-3.3-70b-versatile -> qwen/qwen3.8-27b remapping
+_DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+_GROQ_MODEL = _strip_env_val(os.getenv("GROQ_MODEL")) or _DEFAULT_GROQ_MODEL
+_GROQ_API_KEY = _strip_env_val(os.getenv("GROQ_API_KEY"))
+
+if not _GROQ_API_KEY:
+    raise EnvironmentError(
+        "GROQ_API_KEY is not set. Add it to your .env file or environment."
+    )
+
+llm = ChatGroq(
+    model=_GROQ_MODEL,
+    api_key=_GROQ_API_KEY,
+    temperature=0,
+    max_tokens=_MAX_COMPLETION_TOKENS,
+    max_retries=2,
+)
+
 
 # -----------------------------
 # 3) Router
 # -----------------------------
-ROUTER_SYSTEM = """You are a routing module for a technical blog planner.
-
-Decide whether web research is needed BEFORE planning.
+ROUTER_SYSTEM = """Route a technical blog topic before planning.
 
 Modes:
-- closed_book (needs_research=false): evergreen concepts.
-- hybrid (needs_research=true): evergreen + needs up-to-date examples/tools/models.
-- open_book (needs_research=true): volatile weekly/news/"latest"/pricing/policy.
+- closed_book (needs_research=false): evergreen concepts/algorithms/fundamentals.
+- hybrid (needs_research=true): evergreen + recent tools/models/benchmarks.
+- open_book (needs_research=true): recent news, weekly roundups, "latest", pricing, policy.
 
 If needs_research=true:
-- Output 3–10 high-signal, scoped queries.
-- For open_book weekly roundup, include queries reflecting last 7 days.
+- Output 2 to 4 concise, high-signal search queries (max 4).
+- Set max_results_per_query to 3 or 4.
+- For open_book, focus queries on recent updates near the as-of date.
 """
 
+
 def router_node(state: State) -> dict:
-    decider = llm.with_structured_output(RouterDecision)
-    decision = decider.invoke(
+    decision = _invoke_structured(
+        RouterDecision,
         [
             SystemMessage(content=ROUTER_SYSTEM),
             HumanMessage(content=f"Topic: {state['topic']}\nAs-of date: {state['as_of']}"),
-        ]
+        ],
+        node_name="router",
+        expected_output_tokens=220,
     )
 
     if decision.mode == "open_book":
@@ -148,40 +377,64 @@ def router_node(state: State) -> dict:
     else:
         recency_days = 3650
 
+    capped_queries = [q.strip() for q in (decision.queries or []) if q.strip()][:MAX_RESEARCH_QUERIES]
+
     return {
         "needs_research": decision.needs_research,
         "mode": decision.mode,
-        "queries": decision.queries,
+        "queries": capped_queries,
         "recency_days": recency_days,
     }
+
 
 def route_next(state: State) -> str:
     return "research" if state["needs_research"] else "orchestrator"
 
+
 # -----------------------------
 # 4) Research (Tavily)
 # -----------------------------
-def _tavily_search(query: str, max_results: int = 5) -> List[dict]:
-    if not os.getenv("TAVILY_API_KEY"):
-        return []
+def _tavily_search(query: str, max_results: int = MAX_TAVILY_RESULTS_PER_QUERY) -> List[dict]:
+    """
+    Run a Tavily search with bounded results and truncated snippet content.
+    Raises RuntimeError on hard failures.
+    """
+    api_key = _strip_env_val(os.getenv("TAVILY_API_KEY"))
+    if not api_key:
+        raise RuntimeError(
+            "TAVILY_API_KEY is not set. Add it to your .env file or environment."
+        )
+
+    bounded_results = max(1, min(int(max_results), 5))
     try:
         from langchain_community.tools.tavily_search import TavilySearchResults  # type: ignore
-        tool = TavilySearchResults(max_results=max_results)
+
+        tool = TavilySearchResults(
+            max_results=bounded_results,
+            tavily_api_key=api_key,
+        )
         results = tool.invoke({"query": query})
         out: List[dict] = []
         for r in results or []:
+            url = (r.get("url") or "").strip()
+            if not url:
+                continue
             out.append(
                 {
-                    "title": r.get("title") or "",
-                    "url": r.get("url") or "",
-                    "snippet": r.get("content") or r.get("snippet") or "",
+                    "title": _truncate(r.get("title") or "", MAX_RAW_TITLE_CHARS),
+                    "url": url,
+                    "snippet": _truncate(
+                        r.get("content") or r.get("snippet") or "",
+                        MAX_RAW_SNIPPET_CHARS,
+                    ),
                     "published_at": r.get("published_date") or r.get("published_at"),
                     "source": r.get("source"),
                 }
             )
         return out
-    except Exception:
-        return []
+    except Exception as exc:
+        raise RuntimeError(f"Tavily search failed for query '{query}': {exc}") from exc
+
 
 def _iso_to_date(s: Optional[str]) -> Optional[date]:
     if not s:
@@ -191,95 +444,135 @@ def _iso_to_date(s: Optional[str]) -> Optional[date]:
     except Exception:
         return None
 
-RESEARCH_SYSTEM = """You are a research synthesizer.
 
-Given raw web search results, produce EvidenceItem objects.
-
+RESEARCH_SYSTEM = """Synthesize web search results into an EvidencePack object with top-level key `evidence` (an array of EvidenceItem objects).
 Rules:
-- Only include items with a non-empty url.
-- Prefer relevant + authoritative sources.
-- Normalize published_at to ISO YYYY-MM-DD if reliably inferable; else null (do NOT guess).
-- Keep snippets short.
-- Deduplicate by URL.
+- Keep only relevant, authoritative items with a non-empty url.
+- Deduplicate by url.
+- Set published_at to ISO YYYY-MM-DD if clearly present, else null (never guess).
+- Keep snippet <= 160 chars.
+- Output at most 10 items inside `evidence`.
 """
 
-def research_node(state: State) -> dict:
-    queries = (state.get("queries") or [])[:10]
-    raw: List[dict] = []
-    for q in queries:
-        raw.extend(_tavily_search(q, max_results=6))
 
-    if not raw:
+def _format_raw_results_compact(raw_items: List[dict]) -> str:
+    lines: List[str] = []
+    for i, item in enumerate(raw_items, 1):
+        lines.append(
+            f"{i}. {item.get('title', '')} | {item.get('url', '')} | "
+            f"date={item.get('published_at') or 'unknown'} | {item.get('snippet', '')}"
+        )
+    return "\n".join(lines)
+
+
+def research_node(state: State) -> dict:
+    queries = (state.get("queries") or [])[:MAX_RESEARCH_QUERIES]
+    raw: List[dict] = []
+    errors: List[str] = []
+
+    for q in queries:
+        try:
+            raw.extend(_tavily_search(q, max_results=MAX_TAVILY_RESULTS_PER_QUERY))
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    if errors and not raw:
+        raise RuntimeError("All Tavily searches failed. First error: " + errors[0])
+    if errors:
+        print(f"[research_node] WARNING: some searches failed: {errors}")
+
+    # Deduplicate by URL and cap BEFORE sending to Groq so we never blow TPM
+    seen_urls: set[str] = set()
+    unique_raw: List[dict] = []
+    for item in raw:
+        url = item.get("url", "")
+        if url and url not in seen_urls:
+            seen_urls.add(url)
+            unique_raw.append(item)
+        if len(unique_raw) >= MAX_UNIQUE_RAW_RESULTS:
+            break
+
+    if not unique_raw:
         return {"evidence": []}
 
-    extractor = llm.with_structured_output(EvidencePack)
-    pack = extractor.invoke(
+    compact_raw = _format_raw_results_compact(unique_raw)
+    pack = _invoke_structured(
+        EvidencePack,
         [
             SystemMessage(content=RESEARCH_SYSTEM),
             HumanMessage(
                 content=(
-                    f"As-of date: {state['as_of']}\n"
-                    f"Recency days: {state['recency_days']}\n\n"
-                    f"Raw results:\n{raw}"
+                    f"As-of: {state['as_of']} (recency_days={state['recency_days']})\n"
+                    f"Search results:\n{compact_raw}"
                 )
             ),
-        ]
+        ],
+        node_name="research",
+        expected_output_tokens=700,
     )
 
-    dedup = {}
+    dedup: dict[str, EvidenceItem] = {}
     for e in pack.evidence:
         if e.url:
+            e.snippet = _truncate(e.snippet, MAX_EVIDENCE_SNIPPET_CHARS)
             dedup[e.url] = e
-    evidence = list(dedup.values())
+    evidence = list(dedup.values())[:MAX_EVIDENCE_ITEMS]
 
     if state.get("mode") == "open_book":
         as_of = date.fromisoformat(state["as_of"])
         cutoff = as_of - timedelta(days=int(state["recency_days"]))
-        evidence = [e for e in evidence if (d := _iso_to_date(e.published_at)) and d >= cutoff]
+        filtered = [e for e in evidence if (d := _iso_to_date(e.published_at)) and d >= cutoff]
+        # Keep undated/older evidence only if strict date filtering drops everything
+        evidence = filtered if filtered else evidence[:5]
 
     return {"evidence": evidence}
+
 
 # -----------------------------
 # 5) Orchestrator (Plan)
 # -----------------------------
-ORCH_SYSTEM = """You are a senior technical writer and developer advocate.
-Produce a highly actionable outline for a technical blog post.
+ORCH_SYSTEM = """You are a senior technical writer creating a blog outline.
 
 Requirements:
-- 5–9 tasks, each with goal + 3–6 bullets + target_words.
-- Tags are flexible; do not force a fixed taxonomy.
-
-Grounding:
-- closed_book: evergreen, no evidence dependence.
-- hybrid: use evidence for up-to-date examples; mark those tasks requires_research=True and requires_citations=True.
-- open_book: weekly/news roundup:
-  - Set blog_kind="news_roundup"
-  - No tutorial content unless requested
-  - If evidence is weak, plan should explicitly reflect that (don’t invent events).
-
+- 5–7 tasks, each with goal + 3–5 concise bullets + target_words (150–400).
+- Grounding:
+  - closed_book: evergreen, no evidence dependence.
+  - hybrid: use evidence for recent examples; set requires_research=true and requires_citations=true on those tasks.
+  - open_book: set blog_kind="news_roundup", no tutorials unless requested, never invent events missing from evidence.
 Output must match Plan schema.
 """
 
+
+def _format_evidence_compact(evidence: List[EvidenceItem], max_items: int = 8) -> str:
+    if not evidence:
+        return "(none)"
+    lines: List[str] = []
+    for e in evidence[:max_items]:
+        snip = _truncate(e.snippet, 120)
+        lines.append(f"- {e.title} | {e.url} | {e.published_at or 'unknown'} | {snip}")
+    return "\n".join(lines)
+
+
 def orchestrator_node(state: State) -> dict:
-    planner = llm.with_structured_output(Plan)
     mode = state.get("mode", "closed_book")
     evidence = state.get("evidence", [])
-
     forced_kind = "news_roundup" if mode == "open_book" else None
 
-    plan = planner.invoke(
+    plan = _invoke_structured(
+        Plan,
         [
             SystemMessage(content=ORCH_SYSTEM),
             HumanMessage(
                 content=(
                     f"Topic: {state['topic']}\n"
-                    f"Mode: {mode}\n"
-                    f"As-of: {state['as_of']} (recency_days={state['recency_days']})\n"
-                    f"{'Force blog_kind=news_roundup' if forced_kind else ''}\n\n"
-                    f"Evidence:\n{[e.model_dump() for e in evidence][:16]}"
+                    f"Mode: {mode} | As-of: {state['as_of']} (recency_days={state['recency_days']})\n"
+                    f"{'Force blog_kind=news_roundup' if forced_kind else ''}\n"
+                    f"Evidence:\n{_format_evidence_compact(evidence, max_items=8)}"
                 )
             ),
-        ]
+        ],
+        node_name="orchestrator",
+        expected_output_tokens=900,
     )
     if forced_kind:
         plan.blog_kind = "news_roundup"
@@ -288,94 +581,141 @@ def orchestrator_node(state: State) -> dict:
 
 
 # -----------------------------
-# 6) Fanout
+# 6) Fanout (Per-task scoped context — avoids repeating all evidence/plan to every worker)
 # -----------------------------
+_STOPWORDS = frozenset(
+    {"the", "and", "for", "with", "that", "this", "from", "into", "your", "how", "what", "why", "are", "was", "use"}
+)
+
+
+def _select_relevant_evidence(
+    task: Task, mode: str, evidence: List[EvidenceItem], max_items: int = MAX_WORKER_EVIDENCE_ITEMS
+) -> List[dict]:
+    """
+    Send only task-relevant evidence to each worker so we do not duplicate the
+    entire evidence pack across every worker call.
+    """
+    if not evidence:
+        return []
+    if mode == "closed_book" and not (task.requires_research or task.requires_citations):
+        return []
+
+    task_text = f"{task.title} {task.goal} {' '.join(task.bullets)} {' '.join(task.tags)}".lower()
+    keywords = {w for w in re.findall(r"[a-z0-9]{3,}", task_text) if w not in _STOPWORDS}
+
+    scored: List[tuple[int, EvidenceItem]] = []
+    for item in evidence:
+        item_text = f"{item.title} {item.snippet or ''}".lower()
+        score = sum(1 for kw in keywords if kw in item_text)
+        scored.append((score, item))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    selected = [item for _, item in scored[:max_items]]
+    return [
+        {
+            "title": _truncate(e.title, 100),
+            "url": e.url,
+            "published_at": e.published_at,
+            "snippet": _truncate(e.snippet, 120),
+        }
+        for e in selected
+    ]
+
+
 def fanout(state: State):
     assert state["plan"] is not None
+    plan = state["plan"]
+    mode = state.get("mode", "closed_book")
+    evidence = state.get("evidence", [])
+    blog_meta = {
+        "blog_title": plan.blog_title,
+        "audience": plan.audience,
+        "tone": plan.tone,
+        "blog_kind": plan.blog_kind,
+        "constraints": plan.constraints[:4],
+    }
+
     return [
         Send(
             "worker",
             {
                 "task": task.model_dump(),
                 "topic": state["topic"],
-                "mode": state["mode"],
+                "mode": mode,
                 "as_of": state["as_of"],
-                "recency_days": state["recency_days"],
-                "plan": state["plan"].model_dump(),
-                "evidence": [e.model_dump() for e in state.get("evidence", [])],
+                "blog_meta": blog_meta,
+                "evidence": _select_relevant_evidence(task, mode, evidence),
             },
         )
-        for task in state["plan"].tasks
+        for task in plan.tasks
     ]
+
 
 # -----------------------------
 # 7) Worker
 # -----------------------------
-WORKER_SYSTEM = """You are a senior technical writer and developer advocate.
-Write ONE section of a technical blog post in Markdown.
-
-Constraints:
-- Cover ALL bullets in order.
-- Target words ±15%.
-- Output only section markdown starting with "## <Section Title>".
-
-Scope guard:
-- If blog_kind=="news_roundup", do NOT drift into tutorials (scraping/RSS/how to fetch).
-  Focus on events + implications.
-
-Grounding:
-- If mode=="open_book": do not introduce any specific event/company/model/funding/policy claim unless supported by provided Evidence URLs.
-  For each supported claim, attach a Markdown link ([Source](URL)).
-  If unsupported, write "Not found in provided sources."
-- If requires_citations==true (hybrid tasks): cite Evidence URLs for external claims.
-
-Code:
-- If requires_code==true, include at least one minimal snippet.
+WORKER_SYSTEM = """Write ONE technical blog section in Markdown starting with "## <Section Title>".
+Rules:
+- Cover all bullets in order; stay within target_words ±15%.
+- If blog_kind=="news_roundup", focus on events + implications (no scraping/how-to tutorials).
+- If mode=="open_book" or requires_citations==true, cite ONLY provided Evidence URLs via [Source](URL). If unsupported, note "Not found in provided sources."
+- If requires_code==true, include one minimal code snippet.
 """
+
 
 def worker_node(payload: dict) -> dict:
     task = Task(**payload["task"])
-    plan = Plan(**payload["plan"])
+    meta = payload.get("blog_meta") or {}
+    if not meta and payload.get("plan"):
+        p = payload["plan"]
+        meta = {
+            "blog_title": p.get("blog_title", ""),
+            "audience": p.get("audience", ""),
+            "tone": p.get("tone", ""),
+            "blog_kind": p.get("blog_kind", "explainer"),
+            "constraints": (p.get("constraints") or [])[:4],
+        }
+
     evidence = [EvidenceItem(**e) for e in payload.get("evidence", [])]
-
     bullets_text = "\n- " + "\n- ".join(task.bullets)
-    evidence_text = "\n".join(
-        f"- {e.title} | {e.url} | {e.published_at or 'date:unknown'}"
-        for e in evidence[:20]
-    )
 
-    section_md = llm.invoke(
+    if evidence:
+        evidence_text = "\n".join(
+            f"- {e.title} | {e.url} | {e.published_at or 'unknown'} | {e.snippet or ''}"
+            for e in evidence
+        )
+    else:
+        evidence_text = "(none required for this section)"
+
+    resp = _invoke_groq(
+        llm,
         [
             SystemMessage(content=WORKER_SYSTEM),
             HumanMessage(
                 content=(
-                    f"Blog title: {plan.blog_title}\n"
-                    f"Audience: {plan.audience}\n"
-                    f"Tone: {plan.tone}\n"
-                    f"Blog kind: {plan.blog_kind}\n"
-                    f"Constraints: {plan.constraints}\n"
-                    f"Topic: {payload['topic']}\n"
-                    f"Mode: {payload.get('mode')}\n"
-                    f"As-of: {payload.get('as_of')} (recency_days={payload.get('recency_days')})\n\n"
-                    f"Section title: {task.title}\n"
+                    f"Blog: {meta.get('blog_title')} | Kind: {meta.get('blog_kind')} | "
+                    f"Audience: {meta.get('audience')} | Tone: {meta.get('tone')}\n"
+                    f"Constraints: {meta.get('constraints')}\n"
+                    f"Mode: {payload.get('mode')} | As-of: {payload.get('as_of')}\n\n"
+                    f"Section: {task.title}\n"
                     f"Goal: {task.goal}\n"
-                    f"Target words: {task.target_words}\n"
-                    f"Tags: {task.tags}\n"
-                    f"requires_research: {task.requires_research}\n"
-                    f"requires_citations: {task.requires_citations}\n"
-                    f"requires_code: {task.requires_code}\n"
+                    f"Target words: {task.target_words} | requires_citations={task.requires_citations} | requires_code={task.requires_code}\n"
                     f"Bullets:{bullets_text}\n\n"
-                    f"Evidence (ONLY cite these URLs):\n{evidence_text}\n"
+                    f"Evidence:\n{evidence_text}"
                 )
             ),
-        ]
-    ).content.strip()
+        ],
+        node_name=f"worker_{task.id}",
+        expected_output_tokens=min(900, max(350, int(task.target_words * 2))),
+    )
 
+    section_md = resp.content.strip()
     return {"sections": [(task.id, section_md)]}
 
+
 # ============================================================
-# 8) ReducerWithImages (subgraph)
-#    merge_content -> decide_images -> generate_and_place_images
+# 8) ReducerWithImages subgraph
+#    merge_content → decide_images → generate_and_place_images
 # ============================================================
 def merge_content(state: State) -> dict:
     plan = state["plan"]
@@ -387,92 +727,214 @@ def merge_content(state: State) -> dict:
     return {"merged_md": merged_md}
 
 
-DECIDE_IMAGES_SYSTEM = """You are an expert technical editor.
-Decide if images/diagrams are needed for THIS blog.
+DECIDE_IMAGES_SYSTEM = """Decide if up to 3 technical diagrams/visuals will improve this blog.
 
+Input is a compact outline of the blog's headings and opening snippets.
 Rules:
-- Max 3 images total.
-- Each image must materially improve understanding (diagram/flow/table-like visual).
-- Insert placeholders exactly: [[IMAGE_1]], [[IMAGE_2]], [[IMAGE_3]].
-- If no images needed: md_with_placeholders must equal input and images=[].
-- Avoid decorative images; prefer technical diagrams with short labels.
+- Max 3 images total (`[[IMAGE_1]]`, `[[IMAGE_2]]`, `[[IMAGE_3]]`).
+- Prefer technical diagrams/architecture flows with clear labels; avoid decorative images.
+- In `md_with_placeholders`, list ONLY the chosen `## Heading` line(s) followed immediately by the placeholder line `[[IMAGE_k]]` on the next line.
+- If no images are needed, set `md_with_placeholders=""` and `images=[]`.
 Return strictly GlobalImagePlan.
 """
 
+
+def _build_compact_outline(merged_md: str) -> str:
+    """Extract title + each ## section heading + first 180 chars for lightweight image planning."""
+    lines = merged_md.splitlines()
+    out: List[str] = []
+    snippet_chars = 0
+    in_section = False
+
+    for line in lines:
+        if line.startswith("# ") or line.startswith("## "):
+            out.append(line)
+            snippet_chars = 0
+            in_section = True
+        elif in_section and line.strip() and snippet_chars < 180:
+            take = _truncate(line.strip(), 180 - snippet_chars)
+            out.append(take)
+            snippet_chars += len(take)
+
+    return _truncate("\n".join(out), 4500)
+
+
+def _insert_placeholders_into_markdown(merged_md: str, image_plan: GlobalImagePlan) -> str:
+    """
+    Map placeholders from compact `image_plan.md_with_placeholders` back into the
+    full `merged_md` right after the associated `## Section` heading (or at the
+    end if no heading match is found), preserving 100% of the generated blog text.
+    """
+    images = (image_plan.images or [])[:3]
+    if not images:
+        return merged_md
+
+    compact_lines = (image_plan.md_with_placeholders or "").splitlines()
+    # Map placeholder -> preceding heading line from model output
+    placeholder_to_heading: dict[str, str] = {}
+    last_heading: Optional[str] = None
+    for line in compact_lines:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            last_heading = stripped
+        for spec in images:
+            if spec.placeholder in stripped and spec.placeholder not in placeholder_to_heading:
+                placeholder_to_heading[spec.placeholder] = last_heading or ""
+
+    result_md = merged_md
+    for spec in images:
+        ph = spec.placeholder
+        if ph in result_md:
+            continue
+        heading = placeholder_to_heading.get(ph, "")
+        inserted = False
+        if heading:
+            # Match heading case-insensitively on its own line
+            pattern = re.compile(rf"(^#{{1,3}}\s+{re.escape(heading.lstrip('#').strip())}\s*$)", re.MULTILINE | re.IGNORECASE)
+            if pattern.search(result_md):
+                result_md = pattern.sub(rf"\1\n\n{ph}", result_md, count=1)
+                inserted = True
+        if not inserted:
+            # Fallback: insert after the first ## heading not yet paired, or append
+            m = re.search(r"(^##\s+.+$)", result_md, re.MULTILINE)
+            if m:
+                pos = m.end()
+                result_md = result_md[:pos] + f"\n\n{ph}" + result_md[pos:]
+            else:
+                result_md = result_md.rstrip() + f"\n\n{ph}\n"
+
+    return result_md
+
+
 def decide_images(state: State) -> dict:
-    planner = llm.with_structured_output(GlobalImagePlan)
     merged_md = state["merged_md"]
     plan = state["plan"]
     assert plan is not None
 
-    image_plan = planner.invoke(
+    compact_outline = _build_compact_outline(merged_md)
+    image_plan = _invoke_structured(
+        GlobalImagePlan,
         [
             SystemMessage(content=DECIDE_IMAGES_SYSTEM),
             HumanMessage(
                 content=(
-                    f"Blog kind: {plan.blog_kind}\n"
-                    f"Topic: {state['topic']}\n\n"
-                    "Insert placeholders + propose image prompts.\n\n"
-                    f"{merged_md}"
+                    f"Blog kind: {plan.blog_kind} | Topic: {state['topic']}\n\n"
+                    f"Outline:\n{compact_outline}"
                 )
             ),
-        ]
+        ],
+        node_name="decide_images",
+        expected_output_tokens=600,
     )
 
+    full_md_with_placeholders = _insert_placeholders_into_markdown(merged_md, image_plan)
+    capped_images = (image_plan.images or [])[:3]
+
     return {
-        "md_with_placeholders": image_plan.md_with_placeholders,
-        "image_specs": [img.model_dump() for img in image_plan.images],
+        "md_with_placeholders": full_md_with_placeholders,
+        "image_specs": [img.model_dump() for img in capped_images],
     }
 
 
-def _gemini_generate_image_bytes(prompt: str) -> bytes:
+# -------------------------------------------------------
+# Cloudflare Workers AI — FLUX.1 [schnell] image generation
+# -------------------------------------------------------
+_CF_API_BASE = "https://api.cloudflare.com/client/v4/accounts"
+_CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+_CF_TIMEOUT = 90  # seconds
+
+
+def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
     """
-    Returns raw image bytes generated by Gemini.
-    Requires: pip install google-genai
-    Env var: GOOGLE_API_KEY
+    Generate an image via Cloudflare Workers AI (FLUX.1 schnell).
+
+    Returns raw PNG/JPEG/WebP bytes.
+    Raises RuntimeError with a descriptive message on any failure.
+    Does NOT log API credentials.
     """
-    from google import genai
-    from google.genai import types
+    account_id = _strip_env_val(os.getenv("CLOUDFLARE_ACCOUNT_ID"))
+    api_token = _strip_env_val(os.getenv("CLOUDFLARE_API_TOKEN"))
 
-    api_key = os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        raise RuntimeError("GOOGLE_API_KEY is not set.")
+    if not account_id:
+        raise RuntimeError(
+            "CLOUDFLARE_ACCOUNT_ID is not set. Add it to your .env file."
+        )
+    if not api_token:
+        raise RuntimeError(
+            "CLOUDFLARE_API_TOKEN is not set. Add it to your .env file."
+        )
 
-    client = genai.Client(api_key=api_key)
+    url = f"{_CF_API_BASE}/{account_id}/ai/run/{_CF_MODEL}"
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "prompt": prompt[:2048],  # API limit
+        "steps": 4,              # 1-8; 4 is the default and fast
+    }
 
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash-image",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_modalities=["IMAGE"],
-            safety_settings=[
-                types.SafetySetting(
-                    category="HARM_CATEGORY_DANGEROUS_CONTENT",
-                    threshold="BLOCK_ONLY_HIGH",
-                )
-            ],
-        ),
-    )
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=_CF_TIMEOUT)
+    except requests.exceptions.Timeout:
+        raise RuntimeError(
+            f"Cloudflare image generation timed out after {_CF_TIMEOUT}s. "
+            "Check your network or try again."
+        )
+    except requests.exceptions.RequestException as exc:
+        raise RuntimeError(f"Cloudflare request error: {exc}") from exc
 
-    # Depending on SDK version, parts may hang off resp.candidates[0].content.parts
-    parts = getattr(resp, "parts", None)
-    if not parts and getattr(resp, "candidates", None):
-        try:
-            parts = resp.candidates[0].content.parts
-        except Exception:
-            parts = None
+    if not resp.ok:
+        raise RuntimeError(
+            f"Cloudflare API returned HTTP {resp.status_code}. "
+            f"Body (first 400 chars): {resp.text[:400]}"
+        )
 
-    if not parts:
-        raise RuntimeError("No image content returned (safety/quota/SDK change).")
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Cloudflare returned non-JSON response (status {resp.status_code}). "
+            f"First 400 chars: {resp.text[:400]}"
+        ) from exc
 
-    for part in parts:
-        inline = getattr(part, "inline_data", None)
-        if inline and getattr(inline, "data", None):
-            return inline.data
+    if not data.get("success"):
+        errors = data.get("errors") or []
+        raise RuntimeError(
+            f"Cloudflare API reported failure. Errors: {errors}"
+        )
 
-    raise RuntimeError("No inline image bytes found in response.")
+    result = data.get("result") or {}
+    b64_image = result.get("image")
+
+    if not b64_image:
+        raise RuntimeError(
+            "Cloudflare returned success=true but 'result.image' is missing or empty. "
+            f"Full result keys: {list(result.keys())}"
+        )
+
+    try:
+        img_bytes = base64.b64decode(b64_image)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to base64-decode the image from Cloudflare: {exc}"
+        ) from exc
+
+    is_png = img_bytes[:4] == b"\x89PNG"
+    is_jpg = img_bytes[:2] == b"\xff\xd8"
+    is_webp = img_bytes[8:12] == b"WEBP"
+    if not (is_png or is_jpg or is_webp):
+        raise RuntimeError(
+            f"Cloudflare returned data that does not look like a valid image "
+            f"(first 16 bytes: {img_bytes[:16].hex()}). Generation may have failed."
+        )
+
+    return img_bytes
 
 
+# -------------------------------------------------------
+# Slug helper
+# -------------------------------------------------------
 def _safe_slug(title: str) -> str:
     s = title.strip().lower()
     s = re.sub(r"[^a-z0-9 _-]+", "", s)
@@ -480,31 +942,16 @@ def _safe_slug(title: str) -> str:
     return s or "blog"
 
 
-def _safe_image_filename(raw: str) -> str:
-    """
-    Sanitize an LLM-supplied image filename so it cannot contain:
-    - path separators (directory traversal)
-    - Windows-invalid characters: < > : " / \\ | ? *
-    - leading/trailing dots or spaces
-    Preserves the extension (e.g. .png, .jpg).
-    """
-    # strip any path prefix — keep only the basename
-    name = Path(raw).name
-    # remove Windows-invalid characters
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
-    # collapse multiple underscores/spaces, strip edge dots and spaces
-    name = name.strip(". ")
-    return name or "image.png"
-
-
+# -------------------------------------------------------
+# generate_and_place_images
+# -------------------------------------------------------
 def generate_and_place_images(state: State) -> dict:
     plan = state["plan"]
     assert plan is not None
 
     md = state.get("md_with_placeholders") or state["merged_md"]
-    image_specs = state.get("image_specs", []) or []
+    image_specs = (state.get("image_specs", []) or [])[:3]
 
-    # If no images requested, just write merged markdown
     if not image_specs:
         filename = f"{_safe_slug(plan.blog_title)}.md"
         Path(filename).write_text(md, encoding="utf-8")
@@ -515,23 +962,25 @@ def generate_and_place_images(state: State) -> dict:
 
     for spec in image_specs:
         placeholder = spec["placeholder"]
-        filename = _safe_image_filename(spec["filename"])  # sanitized: no path traversal, no invalid chars
+        filename = spec["filename"]
         out_path = images_dir / filename
 
-        # generate only if needed
-        if not out_path.exists():
+        if out_path.exists():
+            print(f"[generate_and_place_images] Reusing existing image: {out_path}")
+        else:
             try:
-                img_bytes = _gemini_generate_image_bytes(spec["prompt"])
+                img_bytes = _cloudflare_generate_image_bytes(spec["prompt"])
                 out_path.write_bytes(img_bytes)
-            except Exception as e:
-                # graceful fallback: keep doc usable
+                print(f"[generate_and_place_images] Saved {out_path} ({len(img_bytes)} bytes)")
+            except Exception as exc:
                 prompt_block = (
-                    f"> **[IMAGE GENERATION FAILED]** {spec.get('caption','')}\n>\n"
-                    f"> **Alt:** {spec.get('alt','')}\n>\n"
-                    f"> **Prompt:** {spec.get('prompt','')}\n>\n"
-                    f"> **Error:** {e}\n"
+                    f"> **[IMAGE GENERATION FAILED]** {spec.get('caption', '')}\n>\n"
+                    f"> **Alt:** {spec.get('alt', '')}\n>\n"
+                    f"> **Prompt:** {spec.get('prompt', '')}\n>\n"
+                    f"> **Error:** {exc}\n"
                 )
                 md = md.replace(placeholder, prompt_block)
+                print(f"[generate_and_place_images] ERROR for {filename}: {exc}")
                 continue
 
         img_md = f"![{spec['alt']}](images/{filename})\n*{spec['caption']}*"
@@ -541,7 +990,10 @@ def generate_and_place_images(state: State) -> dict:
     Path(filename).write_text(md, encoding="utf-8")
     return {"final": md}
 
-# build reducer subgraph
+
+# -------------------------------------------------------
+# Build reducer subgraph
+# -------------------------------------------------------
 reducer_graph = StateGraph(State)
 reducer_graph.add_node("merge_content", merge_content)
 reducer_graph.add_node("decide_images", decide_images)
@@ -552,9 +1004,9 @@ reducer_graph.add_edge("decide_images", "generate_and_place_images")
 reducer_graph.add_edge("generate_and_place_images", END)
 reducer_subgraph = reducer_graph.compile()
 
-# -----------------------------
+# -------------------------------------------------------
 # 9) Build main graph
-# -----------------------------
+# -------------------------------------------------------
 g = StateGraph(State)
 g.add_node("router", router_node)
 g.add_node("research", research_node)
@@ -571,5 +1023,3 @@ g.add_edge("worker", "reducer")
 g.add_edge("reducer", END)
 
 app = g.compile()
-app
-

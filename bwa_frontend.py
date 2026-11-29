@@ -7,7 +7,7 @@ import zipfile
 from datetime import date
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Optional, List, Iterator, Tuple
+from typing import Any, Dict, Optional, List, Tuple
 
 import pandas as pd
 import streamlit as st
@@ -32,7 +32,6 @@ def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr(md_filename, md_text.encode("utf-8"))
-
         if images_dir.exists() and images_dir.is_dir():
             for p in images_dir.rglob("*"):
                 if p.is_file():
@@ -51,54 +50,85 @@ def images_zip(images_dir: Path) -> Optional[bytes]:
     return buf.getvalue()
 
 
-def try_stream(graph_app, inputs: Dict[str, Any]) -> Iterator[Tuple[str, Any]]:
+# -----------------------------
+# Graph streaming — FIXED to avoid double execution
+# -----------------------------
+def run_graph_once(graph_app, inputs: Dict[str, Any]):
     """
-    Stream graph progress if available; else fall back to invoke.
-    Yields ("updates", step_payload) for each streamed step, then ("final", final_state).
+    Stream the graph progress AND capture the final state in a single execution.
 
-    Fix: accumulate the final state from streamed values instead of calling
-    graph_app.invoke() a second time after streaming (which would run the full
-    LLM/research/image pipeline twice).
+    Yields:
+        ("update", node_name: str, partial_state: dict)   — after each node completes
+        ("final",  None,          final_state: dict)       — once, at the very end
+
+    The graph is executed EXACTLY once; `invoke()` is never called separately.
+    Strategy: stream with stream_mode="updates" and accumulate state incrementally.
+    The last value snapshot is returned as the final state via a second stream pass
+    using stream_mode="values" only if "updates" mode doesn't expose the full state.
+    We use a single stream_mode="values" pass which yields the full state after
+    every node — the last yielded value IS the final state.
     """
-    # --- attempt stream_mode="updates" ---
+    final_state: Dict[str, Any] = {}
+    last_node: Optional[str] = None
+
+    # --- Primary strategy: stream_mode="values" ---
+    # Each step yields the FULL accumulated state; the last step IS the final answer.
+    # We also track node names by looking at updates in a parallel "updates" stream.
+    # To avoid two executions, we use a single "updates" stream and manually
+    # accumulate state from the partial dicts it emits.
+
+    accumulated: Dict[str, Any] = dict(inputs)  # start from inputs
+    stream_started = False
+
     try:
-        accumulated: Dict[str, Any] = dict(inputs)
         for step in graph_app.stream(inputs, stream_mode="updates"):
-            yield ("updates", step)
+            stream_started = True
+            # step is {node_name: {key: value, ...}}
             if isinstance(step, dict):
-                for v in step.values():
-                    if isinstance(v, dict):
-                        accumulated.update(v)
-        yield ("final", accumulated)
+                for node_name, node_output in step.items():
+                    last_node = node_name
+                    if isinstance(node_output, dict):
+                        for k, v in node_output.items():
+                            if k == "sections" and node_name == "worker" and isinstance(v, list):
+                                accumulated["sections"] = list(accumulated.get("sections") or []) + v
+                            else:
+                                accumulated[k] = v
+                    yield ("update", node_name, dict(accumulated))
+        # Stream finished — accumulated IS the final state
+        yield ("final", None, accumulated)
         return
-    except Exception:
-        pass
+    except (NotImplementedError, AttributeError, TypeError) as stream_err:
+        if stream_started:
+            raise RuntimeError(f"Graph execution failed during stream: {stream_err}") from stream_err
+    except Exception as exec_err:
+        raise RuntimeError(f"Graph execution failed: {exec_err}") from exec_err
 
-    # --- attempt stream_mode="values" (each step = full state snapshot) ---
+    # --- Fallback: single invoke() only when streaming is unsupported ---
     try:
-        last_state: Dict[str, Any] = dict(inputs)
-        for step in graph_app.stream(inputs, stream_mode="values"):
-            yield ("values", step)
-            if isinstance(step, dict):
-                last_state = step
-        yield ("final", last_state)
-        return
-    except Exception:
-        pass
-
-    # --- final fallback: plain invoke ---
-    out = graph_app.invoke(inputs)
-    yield ("final", out)
+        final = graph_app.invoke(inputs)
+        yield ("final", None, final)
+    except Exception as invoke_err:
+        raise RuntimeError(f"Graph execution failed: {invoke_err}") from invoke_err
 
 
-def extract_latest_state(current_state: Dict[str, Any], step_payload: Any) -> Dict[str, Any]:
-    if isinstance(step_payload, dict):
-        if len(step_payload) == 1 and isinstance(next(iter(step_payload.values())), dict):
-            inner = next(iter(step_payload.values()))
-            current_state.update(inner)
-        else:
-            current_state.update(step_payload)
-    return current_state
+def extract_progress_summary(state: Dict[str, Any]) -> dict:
+    """Build a compact progress dict for display."""
+    plan = state.get("plan")
+    plan_tasks = 0
+    if isinstance(plan, dict):
+        plan_tasks = len(plan.get("tasks", []))
+    elif hasattr(plan, "tasks"):
+        plan_tasks = len(plan.tasks)
+
+    return {
+        "mode": state.get("mode"),
+        "needs_research": state.get("needs_research"),
+        "queries": (state.get("queries") or [])[:5],
+        "evidence_count": len(state.get("evidence") or []),
+        "tasks": plan_tasks,
+        "images": len(state.get("image_specs") or []),
+        "sections_done": len(state.get("sections") or []),
+    }
 
 
 # -----------------------------
@@ -125,7 +155,6 @@ def render_markdown_with_local_images(md: str):
         before = md[last : m.start()]
         if before:
             parts.append(("md", before))
-
         alt = (m.group("alt") or "").strip()
         src = (m.group("src") or "").strip()
         parts.append(("img", f"{alt}|||{src}"))
@@ -170,13 +199,9 @@ def render_markdown_with_local_images(md: str):
 
 
 # -----------------------------
-# ✅ NEW: Past blogs helpers
+# Past blogs helpers
 # -----------------------------
 def list_past_blogs() -> List[Path]:
-    """
-    Returns .md files in current working directory, newest first.
-    Filters out obvious non-blog markdown files if needed.
-    """
     cwd = Path(".")
     files = [p for p in cwd.glob("*.md") if p.is_file()]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -188,9 +213,6 @@ def read_md_file(p: Path) -> str:
 
 
 def extract_title_from_md(md: str, fallback: str) -> str:
-    """
-    Use first '# ' heading as title if present.
-    """
     for line in md.splitlines():
         if line.startswith("# "):
             t = line[2:].strip()
@@ -202,19 +224,14 @@ def extract_title_from_md(md: str, fallback: str) -> str:
 # Streamlit UI
 # -----------------------------
 st.set_page_config(page_title="LangGraph Blog Writer", layout="wide")
-
 st.title("Blog Writing Agent")
 
 with st.sidebar:
     st.header("Generate New Blog")
-    topic = st.text_area(
-        "Topic",
-        height=120,
-    )
+    topic = st.text_area("Topic", height=120)
     as_of = st.date_input("As-of date", value=date.today())
     run_btn = st.button("🚀 Generate Blog", type="primary")
 
-    # ✅ NEW: Past blogs list (keeps everything else intact)
     st.divider()
     st.subheader("Past blogs")
 
@@ -223,7 +240,6 @@ with st.sidebar:
         st.caption("No saved blogs found (*.md in current folder).")
         selected_md_file = None
     else:
-        # Build labels from file name + (optional) parsed title
         options: List[str] = []
         file_by_label: Dict[str, Path] = {}
         for p in past_files[:50]:
@@ -247,43 +263,45 @@ with st.sidebar:
         if st.button("📂 Load selected blog"):
             if selected_md_file:
                 md_text = read_md_file(selected_md_file)
-                # Load into session_state as if it were a run output
                 st.session_state["last_out"] = {
-                    "plan": None,          # old files don't include plan
-                    "evidence": [],        # old files don't include evidence
-                    "image_specs": [],     # optional (not persisted)
-                    "final": md_text,      # markdown body
+                    "plan": None,
+                    "evidence": [],
+                    "image_specs": [],
+                    "final": md_text,
                 }
-                # also update the topic input to the title (best-effort) without changing UI
-                st.session_state["topic_prefill"] = extract_title_from_md(md_text, selected_md_file.stem)
+                st.session_state["topic_prefill"] = extract_title_from_md(
+                    md_text, selected_md_file.stem
+                )
 
-    
-
-# Keep your topic input as-is; optionally prefill for next run after loading a blog
-if "topic_prefill" in st.session_state and isinstance(st.session_state["topic_prefill"], str):
-    # Do not mutate widgets; just keep as a hint.
+# Topic prefill hint (non-mutating)
+if "topic_prefill" in st.session_state and isinstance(
+    st.session_state["topic_prefill"], str
+):
     pass
 
 # Storage for latest run
 if "last_out" not in st.session_state:
     st.session_state["last_out"] = None
 
-# Layout
+# Storage for logs across reruns
+if "logs" not in st.session_state:
+    st.session_state["logs"] = []
+
+# Tabs
 tab_plan, tab_evidence, tab_preview, tab_images, tab_logs = st.tabs(
     ["🧩 Plan", "🔎 Evidence", "📝 Markdown Preview", "🖼️ Images", "🧾 Logs"]
 )
 
-logs: List[str] = []
-
-
-def log(msg: str):
-    logs.append(msg)
-
-
+# -----------------------------
+# Run the graph — single execution, no double invoke()
+# -----------------------------
 if run_btn:
     if not topic.strip():
         st.warning("Please enter a topic.")
         st.stop()
+
+    # Clear logs for this run
+    st.session_state["logs"] = []
 
     inputs: Dict[str, Any] = {
         "topic": topic.strip(),
@@ -304,40 +322,29 @@ if run_btn:
     status = st.status("Running graph…", expanded=True)
     progress_area = st.empty()
 
-    current_state: Dict[str, Any] = {}
-    last_node = None
-
-    for kind, payload in try_stream(app, inputs):
-        if kind in ("updates", "values"):
-            node_name = None
-            if isinstance(payload, dict) and len(payload) == 1 and isinstance(next(iter(payload.values())), dict):
-                node_name = next(iter(payload.keys()))
-            if node_name and node_name != last_node:
+    try:
+        for kind, node_name, state_snapshot in run_graph_once(app, inputs):
+            if kind == "update":
                 status.write(f"➡️ Node: `{node_name}`")
-                last_node = node_name
+                summary = extract_progress_summary(state_snapshot)
+                progress_area.json(summary)
+                log_entry = f"[update:{node_name}] {json.dumps(summary, default=str)}"
+                st.session_state["logs"].append(log_entry)
 
-            current_state = extract_latest_state(current_state, payload)
+            elif kind == "final":
+                st.session_state["last_out"] = state_snapshot
+                status.update(label="✅ Done", state="complete", expanded=False)
+                st.session_state["logs"].append("[final] Graph completed successfully.")
 
-            summary = {
-                "mode": current_state.get("mode"),
-                "needs_research": current_state.get("needs_research"),
-                "queries": current_state.get("queries", [])[:5] if isinstance(current_state.get("queries"), list) else [],
-                "evidence_count": len(current_state.get("evidence", []) or []),
-                "tasks": len((current_state.get("plan") or {}).get("tasks", [])) if isinstance(current_state.get("plan"), dict) else None,
-                "images": len(current_state.get("image_specs", []) or []),
-                "sections_done": len(current_state.get("sections", []) or []),
-            }
-            progress_area.json(summary)
+    except Exception as exc:
+        status.update(label="❌ Error", state="error", expanded=True)
+        st.error(f"Graph execution failed: {exc}")
+        st.session_state["logs"].append(f"[ERROR] {exc}")
 
-            log(f"[{kind}] {json.dumps(payload, default=str)[:1200]}")
 
-        elif kind == "final":
-            out = payload
-            st.session_state["last_out"] = out
-            status.update(label="✅ Done", state="complete", expanded=False)
-            log("[final] received final state")
-
+# -----------------------------
 # Render last result (if any)
+# -----------------------------
 out = st.session_state.get("last_out")
 if out:
     # --- Plan tab ---
@@ -417,7 +424,6 @@ if out:
             elif isinstance(plan_obj, dict):
                 blog_title = plan_obj.get("blog_title", "blog")
             else:
-                # fallback: parse from markdown title
                 blog_title = extract_title_from_md(final_md, "blog")
 
             md_filename = f"{safe_slug(blog_title)}.md"
@@ -447,7 +453,14 @@ if out:
         else:
             if specs:
                 st.write("**Image plan:**")
-                st.json(specs)
+                # Normalize specs for display (may be dicts or ImageSpec objects)
+                display_specs = []
+                for s in specs:
+                    if hasattr(s, "model_dump"):
+                        display_specs.append(s.model_dump())
+                    else:
+                        display_specs.append(s)
+                st.json(display_specs)
 
             if images_dir.exists():
                 files = [p for p in images_dir.iterdir() if p.is_file()]
@@ -469,11 +482,12 @@ if out:
     # --- Logs tab ---
     with tab_logs:
         st.subheader("Logs")
-        if "logs" not in st.session_state:
-            st.session_state["logs"] = []
-        if logs:
-            st.session_state["logs"].extend(logs)
+        all_logs = st.session_state.get("logs", [])
+        st.text_area(
+            "Event log",
+            value="\n\n".join(all_logs[-80:]),
+            height=520,
+        )
 
-        st.text_area("Event log", value="\n\n".join(st.session_state["logs"][-80:]), height=520)
 else:
     st.info("Enter a topic and click **Generate Blog**.")

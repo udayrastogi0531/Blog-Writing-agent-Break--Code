@@ -3,14 +3,13 @@
 > A multi-agent LangGraph system that researches, plans, and writes complete technical blog posts in parallel — from a single topic prompt to a fully-formatted Markdown file.
 
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![LangGraph](https://img.shields.io/badge/LangGraph-0.3+-1a1a2e?style=flat-square&logo=chainlink&logoColor=white)](https://github.com/langchain-ai/langgraph)
-[![LangChain](https://img.shields.io/badge/LangChain-0.3+-2d3436?style=flat-square&logo=chainlink&logoColor=white)](https://www.langchain.com/)
-[![OpenAI](https://img.shields.io/badge/OpenAI-GPT--4.1--mini-412991?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
-[![Groq](https://img.shields.io/badge/Groq-API-F55036?style=flat-square&logo=groq&logoColor=white)](https://console.groq.com/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-1.2+-1a1a2e?style=flat-square&logo=chainlink&logoColor=white)](https://github.com/langchain-ai/langgraph)
+[![LangChain](https://img.shields.io/badge/LangChain-1.0+-2d3436?style=flat-square&logo=chainlink&logoColor=white)](https://www.langchain.com/)
+[![Groq](https://img.shields.io/badge/Groq-openai%2Fgpt--oss--120b-F55036?style=flat-square&logo=groq&logoColor=white)](https://console.groq.com/)
 [![Tavily](https://img.shields.io/badge/Tavily-Search-0057FF?style=flat-square&logo=searxng&logoColor=white)](https://tavily.com/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1.40+-FF4B4B?style=flat-square&logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![Cloudflare](https://img.shields.io/badge/Cloudflare-FLUX.1--schnell-F38020?style=flat-square&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers-ai/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-1.35+-FF4B4B?style=flat-square&logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![Pydantic](https://img.shields.io/badge/Pydantic-v2-E92063?style=flat-square&logo=pydantic&logoColor=white)](https://docs.pydantic.dev/)
-[![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
 ---
 
@@ -51,8 +50,8 @@
 The agent employs an **Orchestrator–Worker architecture** combined with **parallel fan-out execution** via LangGraph's `Send` API. A router first determines whether the topic requires live web research (using Tavily Search), then an orchestrator decomposes the topic into 5–9 structured writing tasks. Each task is dispatched to a **parallel worker agent** that writes one complete section. The results are aggregated by a **reducer subgraph** that:
 
 1. Merges sections in deterministic order
-2. Optionally injects AI-generated images via Gemini
-3. Saves the final blog as a `.md` file
+2. Optionally injects AI-generated diagrams via **Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell`)**
+3. Saves the final blog as a `.md` file alongside a `.meta.json` sidecar for Past Blogs reload
 
 A **Streamlit frontend** provides a real-time UI for topic input, progress monitoring, evidence inspection, blog preview with local image rendering, and one-click Markdown/ZIP download.
 
@@ -97,7 +96,7 @@ The project is structured as a learning progression across five notebooks, evolv
 | Parallel Fan-Out | All sections written simultaneously using LangGraph `Send` |
 | Deterministic Ordering | Sections sorted by `task_id` before assembly |
 | Reducer Subgraph | 3-node merger pipeline: merge → decide images → generate/place images |
-| AI Image Generation | Optional Gemini-powered technical diagrams inline in the blog |
+| AI Image Generation | Optional Cloudflare FLUX.1-schnell technical diagrams inline in the blog |
 | Markdown Output | Clean, publication-ready `.md` file with sanitized filename |
 | Streamlit Frontend | Real-time progress, evidence viewer, preview, and download |
 | Past Blog Loader | Browse and reload any previously generated `.md` blog in the UI |
@@ -110,15 +109,14 @@ The project is structured as a learning progression across five notebooks, evolv
 
 | Component | Technology | Purpose |
 |---|---|---|
-| Agent Orchestration | [LangGraph](https://github.com/langchain-ai/langgraph) `>=0.3` | Stateful graph, fan-out, reducer subgraph |
-| LLM Framework | [LangChain](https://www.langchain.com/) `>=0.3` | Message templates, structured output |
-| Production LLM | [OpenAI GPT-4.1-mini](https://platform.openai.com/) via `langchain-openai` | All nodes in `bwa_backend.py` |
-| Beginner Notebook LLM | [Groq API](https://console.groq.com/) via `langchain-groq` | `1_bwa_basic.ipynb` (ChatGroq) |
+| Agent Orchestration | [LangGraph](https://github.com/langchain-ai/langgraph) `>=1.2` | Stateful graph, fan-out, reducer subgraph |
+| LLM Core | [LangChain Core](https://www.langchain.com/) `>=1.0` | Message templates, structured output |
+| Production LLM | [Groq](https://console.groq.com/) (`openai/gpt-oss-120b`) via `langchain-groq` | All nodes in `bwa_backend.py` with TPM pacing |
 | Structured Output | [Pydantic v2](https://docs.pydantic.dev/) | `Plan`, `Task`, `RouterDecision`, `EvidenceItem`, `ImageSpec` schemas |
-| Web Research | [Tavily Search](https://tavily.com/) via `langchain-community` | Research node, evidence synthesis |
-| Image Generation | [Google Gemini](https://deepmind.google/technologies/gemini/) (`gemini-2.5-flash-image`) | AI-generated technical diagrams |
-| Frontend UI | [Streamlit](https://streamlit.io/) `>=1.40` | Interactive blog generation UI |
-| Data Display | [Pandas](https://pandas.pydata.org/) | Plan/evidence tables in UI |
+| Web Research | [Tavily Search](https://tavily.com/) via `tavily-python` | Research node, URL normalization & evidence synthesis |
+| Image Generation | [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/) (`@cf/black-forest-labs/flux-1-schnell`) | AI-generated technical diagrams via REST API |
+| Frontend UI | [Streamlit](https://streamlit.io/) `>=1.35` | Interactive blog generation UI |
+| Data Display | [Pandas](https://pandas.pydata.org/) | Plan/evidence/token tables in UI |
 | Environment | [python-dotenv](https://github.com/theskumar/python-dotenv) | API key management |
 
 ---
@@ -166,14 +164,14 @@ flowchart TD
     end
 
     subgraph apis["External APIs"]
-        OAI["OpenAI\nGPT-4.1-mini"]
+        GROQ["Groq API\nopenai/gpt-oss-120b"]
         TAV["Tavily\nSearch API"]
-        GEM["Google Gemini\nImage API"]
+        CF["Cloudflare Workers AI\nflux-1-schnell"]
     end
 
-    R & RS & O & W1 & W2 & WN & DI -->|"LLM calls"| OAI
+    R & RS & O & W1 & W2 & WN & DI -->|"LLM calls (TPM paced)"| GROQ
     RS -->|"search queries"| TAV
-    GI -->|"image prompts"| GEM
+    GI -->|"image prompts"| CF
 ```
 
 ---
@@ -191,7 +189,7 @@ flowchart LR
     orchestrator -->|"fanout: Send × N"| worker["worker\n× N parallel"]
     worker -->|"operator.add → sections"| merge["merge_content\nSort + Assemble"]
     merge --> decide["decide_images\nGlobalImagePlan"]
-    decide --> gen["generate_and_place_images\nGemini + Write .md"]
+    decide --> gen["generate_and_place_images\nCloudflare FLUX + Write .md"]
     gen --> END(["⏹ END"])
 
     style START fill:#27ae60,color:#fff
@@ -361,7 +359,7 @@ def merge_content(state: State) -> dict:
 Calls the LLM with `llm.with_structured_output(GlobalImagePlan)` to decide if technical diagrams (max 3) would materially improve the blog. Inserts `[[IMAGE_1]]`, `[[IMAGE_2]]`, `[[IMAGE_3]]` placeholders at appropriate positions in the Markdown.
 
 ### Step 3 — `generate_and_place_images`
-For each `ImageSpec`, calls the **Google Gemini `gemini-2.5-flash-image`** model to generate image bytes, saves them to `images/<filename>.png`, and replaces each placeholder with an inline Markdown image reference. If Gemini is unavailable (no `GOOGLE_API_KEY` or quota error), the placeholder is replaced with a Markdown blockquote describing the intended image — the blog remains usable.
+For each `ImageSpec`, calls **Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell`)** via REST API with bounded retries, validates image magic bytes, aligns the saved extension (`images/<filename>`), and replaces each placeholder with an inline Markdown image reference. If Cloudflare is unavailable or disabled, the placeholder is replaced with a descriptive Markdown blockquote so the blog remains usable.
 
 ### Diagram E — Sequence Diagram: Fan-Out to Final Assembly
 
@@ -437,14 +435,16 @@ def _safe_image_filename(raw: str) -> str:
 
 ```
 blog-writing-agent-main/
-├── bwa_backend.py              # LangGraph compiled graph (all agents + reducer subgraph)
-├── bwa_frontend.py             # Streamlit UI (import app from bwa_backend)
+├── bwa_backend.py              # LangGraph compiled graph (Groq + Tavily + Cloudflare FLUX)
+├── bwa_frontend.py             # Streamlit UI (imports app from bwa_backend)
+├── bwa_utils.py                # Shared slug, image filename, and path-safety helpers
+├── tests/                      # Pytest unit & mocked end-to-end test suite
 │
 ├── 1_bwa_basic.ipynb           # Notebook 1: Minimal agent (ChatGroq, no research)
 ├── 2_bwa_improved_prompting.ipynb  # Notebook 2: Better prompts, blog_kind, constraints
 ├── 3_bwa_research.ipynb        # Notebook 3: Router + Tavily research node added
 ├── 4_bwa_research_fine_tuned.ipynb # Notebook 4: Recency filtering, as_of date logic
-├── 5_bwa_image.ipynb           # Notebook 5: Gemini image generation + reducer subgraph
+├── 5_bwa_image.ipynb           # Notebook 5: Image generation + reducer subgraph
 ├── tavily_test.ipynb           # Utility: Tavily API connectivity test
 │
 ├── requirements.txt            # Python dependencies
@@ -460,8 +460,8 @@ blog-writing-agent-main/
 ### Prerequisites
 
 - Python 3.11 or higher
-- At minimum an **OpenAI API key** (for the production backend) or **Groq API key** (for Notebook 1)
-- Optionally a **Tavily API key** (for web research mode) and **Google API key** (for image generation)
+- A **Groq API key** (`GROQ_API_KEY`, required for text generation)
+- Optionally a **Tavily API key** (`TAVILY_API_KEY` for web research) and **Cloudflare Workers AI credentials** (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` for FLUX image generation)
 
 ### Steps
 
@@ -494,17 +494,16 @@ cp .env.example .env
 Create a `.env` file in the project root:
 
 ```env
-# Required for bwa_backend.py and notebooks 2–5
-OPENAI_API_KEY=sk-...
-
-# Required for 1_bwa_basic.ipynb (ChatGroq)
+# Required for text generation (Groq)
 GROQ_API_KEY=gsk_...
+# Optional: GROQ_MODEL=openai/gpt-oss-120b
 
 # Optional — enables web research mode (hybrid / open_book)
 TAVILY_API_KEY=tvly-...
 
-# Optional — enables AI image generation via Gemini
-GOOGLE_API_KEY=AIza...
+# Optional — enables AI image generation via Cloudflare FLUX
+CLOUDFLARE_ACCOUNT_ID=...
+CLOUDFLARE_API_TOKEN=...
 ```
 
 > **Never commit your `.env` file.** It is listed in `.gitignore`. Use `.env.example` as the template.
@@ -513,10 +512,9 @@ GOOGLE_API_KEY=AIza...
 
 | Key | Service | URL | Required |
 |---|---|---|---|
-| `OPENAI_API_KEY` | OpenAI Platform | https://platform.openai.com/api-keys | Yes (backend) |
-| `GROQ_API_KEY` | Groq Console | https://console.groq.com | Yes (notebook 1) |
-| `TAVILY_API_KEY` | Tavily Dashboard | https://app.tavily.com | Optional |
-| `GOOGLE_API_KEY` | Google AI Studio | https://aistudio.google.com | Optional |
+| `GROQ_API_KEY` | Groq Console | https://console.groq.com/keys | Yes |
+| `TAVILY_API_KEY` | Tavily Dashboard | https://app.tavily.com | Optional (required for `open_book`) |
+| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | Cloudflare Dashboard | https://dash.cloudflare.com | Optional (for FLUX images) |
 
 ---
 
@@ -661,7 +659,7 @@ The five Jupyter notebooks form a step-by-step learning path from a minimal mult
 | `4_bwa_research_fine_tuned.ipynb` | ChatOpenAI | `as_of` date, `recency_days` filtering, `open_book` vs `hybrid` recency cutoffs, `(task_id, section_md)` ordered tuple sections |
 | `5_bwa_image.ipynb` | ChatOpenAI + Gemini | `GlobalImagePlan` / `ImageSpec` schemas, reducer subgraph (`merge_content → decide_images → generate_and_place_images`), Gemini image API integration |
 
-> **Note:** Notebook 1 uses ChatGroq with `langchain-groq` and requires a `GROQ_API_KEY`. Notebooks 2–5 use `ChatOpenAI` and require an `OPENAI_API_KEY`. The production backend (`bwa_backend.py`) uses ChatOpenAI.
+> **Note:** The production backend (`bwa_backend.py`) uses **Groq** (`ChatGroq`), **Tavily** (`TavilyClient`), and **Cloudflare Workers AI** (`flux-1-schnell`). The historical learning notebooks (`2–5`) retain their original progression examples.
 
 ---
 
@@ -722,11 +720,11 @@ Working through this project demonstrates deep understanding of:
 
 | Challenge | Solution |
 |---|---|
-| **Non-deterministic section ordering** when parallel workers complete at different times | Switched from `List[str]` to `List[tuple[int, str]]` with `task_id`; `merge_content` sorts by `task_id` before assembly |
-| **Duplicate LLM invocation** in the original `try_stream()` — the graph ran twice per button click | Fixed: accumulate state from streaming events; never call `graph_app.invoke()` after `graph_app.stream()` completes |
-| **Windows-invalid filename characters** in LLM-generated image filenames (path traversal risk) | Added `_safe_image_filename()` using `Path.name` to strip path prefixes and `re.sub` to remove invalid characters |
+| **Duplicate LLM invocation** in the original `try_stream()` — the graph ran twice per button click | Fixed in `run_graph_once()`: streams updates once and propagates runtime errors without re-invoking |
+| **Free-tier Groq TPM limit (413 / 429)** from large raw search payloads and parallel bursts | Added URL normalization, snippet truncation, per-worker evidence filtering, compact image outline, and sliding-window TPM pacing |
+| **Windows-invalid filename characters** in LLM-generated image filenames (path traversal risk) | Extracted `safe_image_filename()` and `resolve_safe_path()` in `bwa_utils.py` |
 | **Hardcoded absolute `.env` path** in Notebook 1, breaking portability across machines | Replaced `load_dotenv(r"D:\...\env")` with `load_dotenv()` to use standard `.env` discovery |
-| **Graceful degradation** when optional APIs (Tavily, Gemini) are absent | Tavily: returns `[]` and skips research; Gemini: catches exception and inserts descriptive blockquote instead of image |
+| **Graceful degradation** when optional APIs (Tavily, Cloudflare) are absent | Hybrid mode degrades cleanly when `TAVILY_API_KEY` is missing; Cloudflare failures insert descriptive blockquotes |
 | **LLM plan drift in news_roundup mode** (workers writing tutorial content instead of event analysis) | Added scope guard in `WORKER_SYSTEM` prompt: explicitly prohibits tutorial drift when `blog_kind == "news_roundup"` |
 
 ---
@@ -738,33 +736,3 @@ AI Engineer | LangGraph & Multi-Agent Systems
 
 - **GitHub:** [@udayrastogi0531](https://github.com/udayrastogi0531)
 - **Repository:** [Blog-Writing-agent-main](https://github.com/udayrastogi0531/Blog-Writing-agent-main)
-
----
-
-## License
-
-This project is licensed under the MIT License.
-
-```
-MIT License
-
-Copyright (c) 2026 Uday Rastogi
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import operator
 import os
 import re
@@ -31,6 +32,13 @@ from bwa_utils import (
 # Load .env — override=False keeps real env vars ahead of file values.
 # strip_whitespace is handled manually so quotes around values don't break keys.
 load_dotenv(override=False)
+
+logger = logging.getLogger("bwa")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logger.addHandler(_handler)
+logger.setLevel(os.getenv("BWA_LOG_LEVEL", "INFO").upper())
 
 
 # ============================================================
@@ -176,7 +184,7 @@ def _invoke_groq(runnable: Any, messages: List[BaseMessage], node_name: str, exp
         "input_chars": total_chars,
         "est_input_tokens": est_in_tokens,
     }
-    print(f"[{node_name}] input_chars={total_chars}, est_input_tokens~={est_in_tokens}")
+    logger.info("[%s] input_chars=%d, est_input_tokens~=%d", node_name, total_chars, est_in_tokens)
 
     max_attempts = 4
     last_exc: Optional[Exception] = None
@@ -203,7 +211,13 @@ def _invoke_groq(runnable: Any, messages: List[BaseMessage], node_name: str, exp
                         f"Groq model TPM limit ({lim_match.group(1)}). Reduce prompt/input size.",
                     ) from exc
                 wait_s = _extract_retry_after_seconds(err_str, attempt)
-                print(f"[{node_name}] Groq rate limit hit; retrying in {wait_s:.1f}s (attempt {attempt + 1}/{max_attempts})")
+                logger.warning(
+                    "[%s] Groq rate limit hit; retrying in %.1fs (attempt %d/%d)",
+                    node_name,
+                    wait_s,
+                    attempt + 1,
+                    max_attempts,
+                )
                 time.sleep(wait_s)
                 continue
             raise ProviderError("groq", f"[{node_name}] Groq call failed: {exc}") from exc
@@ -244,7 +258,11 @@ def _invoke_structured(schema: type[BaseModel], messages: List[BaseMessage], nod
                 or "400" in err_str
             )
             if is_schema_err and idx < len(methods) - 1:
-                print(f"[{node_name}] Structured output ({m_kwargs['method']}) failed; trying fallback method...")
+                logger.warning(
+                    "[%s] Structured output (%s) failed; trying fallback method...",
+                    node_name,
+                    m_kwargs["method"],
+                )
                 if methods[idx + 1]["method"] == "json_mode":
                     schema_hint = f"\n\nReturn ONLY a valid JSON object matching schema {schema.__name__} with keys: {list(schema.model_fields.keys())}."
                     messages = [
@@ -573,7 +591,7 @@ def research_node(state: State) -> dict:
     if errors and not raw:
         raise RuntimeError("All Tavily searches failed. First error: " + errors[0])
     if errors:
-        print(f"[research_node] WARNING: some searches failed: {errors}")
+        logger.warning("[research_node] some searches failed: %s", errors)
 
     # Deduplicate by URL and cap BEFORE sending to Groq so we never blow TPM
     seen_urls: set[str] = set()
@@ -1047,12 +1065,12 @@ def generate_and_place_images(state: State) -> dict:
         out_path = resolve_safe_path(images_dir, filename)
 
         if out_path.exists():
-            print(f"[generate_and_place_images] Reusing existing image: {out_path}")
+            logger.info("[generate_and_place_images] Reusing existing image: %s", out_path)
         else:
             try:
                 img_bytes = _cloudflare_generate_image_bytes(spec["prompt"])
                 out_path.write_bytes(img_bytes)
-                print(f"[generate_and_place_images] Saved {out_path} ({len(img_bytes)} bytes)")
+                logger.info("[generate_and_place_images] Saved %s (%d bytes)", out_path, len(img_bytes))
             except Exception as exc:
                 prompt_block = (
                     f"> **[IMAGE GENERATION FAILED]** {spec.get('caption', '')}\n>\n"
@@ -1061,7 +1079,7 @@ def generate_and_place_images(state: State) -> dict:
                     f"> **Error:** {exc}\n"
                 )
                 md = md.replace(placeholder, prompt_block)
-                print(f"[generate_and_place_images] ERROR for {filename}: {exc}")
+                logger.error("[generate_and_place_images] ERROR for %s: %s", filename, exc)
                 continue
 
         img_md = f"![{spec['alt']}](images/{filename})\n*{spec['caption']}*"

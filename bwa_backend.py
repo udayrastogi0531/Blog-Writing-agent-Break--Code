@@ -864,10 +864,13 @@ def worker_node(payload: dict) -> dict:
 #    merge_content → decide_images → generate_and_place_images
 # ============================================================
 def merge_content(state: State) -> dict:
-    plan = state["plan"]
+    plan = state.get("plan")
     if plan is None:
-        raise ValueError("merge_content called without plan.")
-    ordered_sections = [md for _, md in sorted(state["sections"], key=lambda x: x[0])]
+        raise ValidationError("merge_content called without plan.")
+    raw_sections = state.get("sections") or []
+    ordered_sections = [md.strip() for _, md in sorted(raw_sections, key=lambda x: x[0]) if (md or "").strip()]
+    if not ordered_sections:
+        raise ValidationError("merge_content received no non-empty sections to assemble.")
     body = "\n\n".join(ordered_sections).strip()
     merged_md = f"# {plan.blog_title}\n\n{body}\n"
     return {"merged_md": merged_md}

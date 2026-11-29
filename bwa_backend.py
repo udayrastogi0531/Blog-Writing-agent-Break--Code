@@ -12,6 +12,7 @@ from collections import deque
 from datetime import date, timedelta
 from pathlib import Path
 from typing import TypedDict, List, Optional, Literal, Annotated, Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -637,6 +638,36 @@ def _tavily_search(query: str, max_results: int = MAX_TAVILY_RESULTS_PER_QUERY) 
         raise ProviderError("tavily", f"Tavily search failed for query '{query}': {exc}") from exc
 
 
+_TRACKING_PARAMS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "source"})
+
+
+def _normalize_url(url: str) -> str:
+    """Strip common tracking query parameters and trailing slashes for deduplication."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        clean_qs = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+            if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_PARAMS
+        ]
+        path = parsed.path.rstrip("/") or "/"
+        return urlunparse(
+            (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                path,
+                "",
+                urlencode(clean_qs),
+                "",
+            )
+        )
+    except Exception:
+        return raw
+
+
 def _iso_to_date(s: Optional[str]) -> Optional[date]:
     if not s:
         return None
@@ -682,13 +713,14 @@ def research_node(state: State) -> dict:
     if errors:
         logger.warning("[research_node] some searches failed: %s", errors)
 
-    # Deduplicate by URL and cap BEFORE sending to Groq so we never blow TPM
+    # Deduplicate by normalized URL and cap BEFORE sending to Groq so we never blow TPM
     seen_urls: set[str] = set()
     unique_raw: List[dict] = []
     for item in raw:
-        url = item.get("url", "")
-        if url and url not in seen_urls:
-            seen_urls.add(url)
+        norm = _normalize_url(item.get("url", ""))
+        if norm and norm not in seen_urls:
+            seen_urls.add(norm)
+            item["url"] = norm
             unique_raw.append(item)
         if len(unique_raw) >= MAX_UNIQUE_RAW_RESULTS:
             break

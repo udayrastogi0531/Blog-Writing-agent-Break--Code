@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import bwa_backend
-from bwa_backend import ProviderError, _tavily_search
+from bwa_backend import ProviderError, _normalize_url, _tavily_search
 
 
 def test_tavily_search_uses_tavily_client_and_truncates(monkeypatch):
@@ -53,3 +53,9 @@ def test_tavily_search_wraps_client_errors_in_provider_error(monkeypatch):
     with pytest.raises(ProviderError) as exc_info:
         _tavily_search("langgraph")
     assert exc_info.value.provider == "tavily"
+
+
+def test_normalize_url_strips_tracking_params_and_trailing_slash():
+    u1 = _normalize_url("HTTPS://Example.com/blog/post/?utm_source=x&id=42&fbclid=abc#sec")
+    u2 = _normalize_url("https://example.com/blog/post?id=42")
+    assert u1 == u2 == "https://example.com/blog/post?id=42"

@@ -180,6 +180,27 @@ def _extract_retry_after_seconds(err_text: str, attempt: int) -> float:
     return min(2.0 ** (attempt + 1), 30.0)
 
 
+def _extract_usage_tokens(resp: Any) -> Optional[tuple[int, int, int]]:
+    """Extract (input_tokens, output_tokens, total_tokens) from LangChain/Groq response if present."""
+    um = getattr(resp, "usage_metadata", None)
+    if isinstance(um, dict) and um.get("total_tokens"):
+        return (
+            int(um.get("input_tokens") or 0),
+            int(um.get("output_tokens") or 0),
+            int(um.get("total_tokens") or 0),
+        )
+    rm = getattr(resp, "response_metadata", None)
+    if isinstance(rm, dict):
+        tu = rm.get("token_usage")
+        if isinstance(tu, dict) and tu.get("total_tokens"):
+            return (
+                int(tu.get("prompt_tokens") or 0),
+                int(tu.get("completion_tokens") or 0),
+                int(tu.get("total_tokens") or 0),
+            )
+    return None
+
+
 def _invoke_groq(runnable: Any, messages: List[BaseMessage], node_name: str, expected_output_tokens: int = 600) -> Any:
     """
     Invoke a Groq LLM or structured-output runnable with:
@@ -205,7 +226,22 @@ def _invoke_groq(runnable: Any, messages: List[BaseMessage], node_name: str, exp
     for attempt in range(max_attempts):
         _wait_for_tpm_budget(est_total)
         try:
-            return runnable.invoke(safe_messages)
+            resp = runnable.invoke(safe_messages)
+            usage = _extract_usage_tokens(resp)
+            if usage:
+                in_tok, out_tok, tot_tok = usage
+                with _rate_lock:
+                    _node_token_stats[node_name].update(
+                        {
+                            "actual_input_tokens": in_tok,
+                            "actual_output_tokens": out_tok,
+                            "actual_total_tokens": tot_tok,
+                        }
+                    )
+                    if _token_history:
+                        ts, _ = _token_history.pop()
+                        _token_history.append((ts, tot_tok))
+            return resp
         except Exception as exc:
             last_exc = exc
             err_str = str(exc)

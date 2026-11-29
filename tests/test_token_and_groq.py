@@ -37,3 +37,18 @@ def test_enforce_input_limit_trims_human_message():
     trimmed = _enforce_input_limit(msgs, node_name="n", max_chars=400)
     assert sum(len(str(m.content)) for m in trimmed) <= 400
     assert str(trimmed[0].content) == "SYS"
+
+
+def test_invoke_groq_records_actual_usage_metadata():
+    reset_token_stats()
+    fake_resp = SimpleNamespace(
+        content="hi",
+        usage_metadata={"input_tokens": 42, "output_tokens": 11, "total_tokens": 53},
+        response_metadata={},
+    )
+    fake = SimpleNamespace(invoke=lambda msgs: fake_resp)
+    _invoke_groq(fake, [SystemMessage(content="s"), HumanMessage(content="u")], node_name="usage_node")
+    stats = get_token_stats()["usage_node"]
+    assert stats["actual_input_tokens"] == 42
+    assert stats["actual_output_tokens"] == 11
+    assert stats["actual_total_tokens"] == 53

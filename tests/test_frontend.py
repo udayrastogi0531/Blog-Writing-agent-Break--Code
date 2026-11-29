@@ -1,10 +1,15 @@
 """Tests for Streamlit frontend helpers and single-execution streaming."""
 from __future__ import annotations
 
+import io
+import zipfile
+
 import pytest
 
 import bwa_frontend
 from bwa_frontend import (
+    bundle_zip,
+    extract_blog_image_paths,
     extract_progress_summary,
     extract_title_from_md,
     run_graph_once,
@@ -60,3 +65,21 @@ def test_extract_title_and_progress_summary():
     summary = extract_progress_summary({"mode": "hybrid", "queries": ["a", "b"], "sections": [(1, "x")]})
     assert summary["mode"] == "hybrid"
     assert summary["sections_done"] == 1
+
+
+def test_bundle_zip_includes_only_referenced_images(tmp_path):
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    used_img = img_dir / "used.png"
+    unused_img = img_dir / "unrelated_old.png"
+    used_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    unused_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    md = "# Title\n\n![diagram](images/used.png)\n*cap*\n"
+    found = extract_blog_image_paths(md, img_dir)
+    assert [p.name for p in found] == ["used.png"]
+
+    raw_zip = bundle_zip(md, "title.md", img_dir)
+    with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+        names = set(zf.namelist())
+    assert names == {"title.md", "images/used.png"}

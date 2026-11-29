@@ -22,25 +22,45 @@ from bwa_utils import safe_slug
 # -----------------------------
 # Helpers
 # -----------------------------
+def extract_blog_image_paths(md_text: str, images_dir: Path) -> List[Path]:
+    """Return existing local image Paths referenced in `md_text`, preserving order."""
+    seen: set[Path] = set()
+    paths: List[Path] = []
+    for m in _MD_IMG_RE.finditer(md_text or ""):
+        src = (m.group("src") or "").strip()
+        if not src or src.startswith(("http://", "https://")):
+            continue
+        candidate = Path(src.lstrip("./"))
+        if not candidate.exists():
+            candidate = images_dir / Path(src).name
+        if candidate.exists() and candidate.is_file():
+            resolved = candidate.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                paths.append(candidate)
+    return paths
+
+
 def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr(md_filename, md_text.encode("utf-8"))
-        if images_dir.exists() and images_dir.is_dir():
-            for p in images_dir.rglob("*"):
-                if p.is_file():
-                    z.write(p, arcname=str(p))
+        for p in extract_blog_image_paths(md_text, images_dir):
+            z.write(p, arcname=f"images/{p.name}")
     return buf.getvalue()
 
 
-def images_zip(images_dir: Path) -> Optional[bytes]:
-    if not images_dir.exists() or not images_dir.is_dir():
+def images_zip(images_dir: Path, files: Optional[List[Path]] = None) -> Optional[bytes]:
+    target_files = files if files is not None else (
+        [p for p in images_dir.rglob("*") if p.is_file()] if images_dir.exists() and images_dir.is_dir() else []
+    )
+    if not target_files:
         return None
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        for p in images_dir.rglob("*"):
+        for p in target_files:
             if p.is_file():
-                z.write(p, arcname=str(p))
+                z.write(p, arcname=f"images/{p.name}")
     return buf.getvalue()
 
 
@@ -417,9 +437,11 @@ def render_app() -> None:
             st.subheader("Images")
             specs = out.get("image_specs") or []
             images_dir = get_images_dir()
+            blog_md = out.get("final") or ""
+            referenced_files = extract_blog_image_paths(blog_md, images_dir)
 
-            if not specs and not images_dir.exists():
-                st.info("No images generated for this blog.")
+            if not specs and not referenced_files:
+                st.info("No images generated or referenced for this blog.")
             else:
                 if specs:
                     st.write("**Image plan:**")
@@ -428,15 +450,11 @@ def render_app() -> None:
                     ]
                     st.json(display_specs)
 
-                if images_dir.exists():
-                    files = [p for p in images_dir.iterdir() if p.is_file()]
-                    if not files:
-                        st.warning("images/ exists but is empty.")
-                    else:
-                        for p in sorted(files):
-                            st.image(str(p), caption=p.name, use_container_width=True)
+                if referenced_files:
+                    for p in referenced_files:
+                        st.image(str(p), caption=p.name, use_container_width=True)
 
-                    z = images_zip(images_dir)
+                    z = images_zip(images_dir, files=referenced_files)
                     if z:
                         st.download_button(
                             "⬇️ Download Images (zip)",
@@ -444,6 +462,8 @@ def render_app() -> None:
                             file_name="images.zip",
                             mime="application/zip",
                         )
+                elif specs:
+                    st.warning("Image specs exist, but no local image files were found.")
 
         with tab_logs:
             st.subheader("Logs")

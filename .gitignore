@@ -36,8 +36,12 @@ ENV/
 *.md
 !README.md
 
-# Generated images from Gemini
+# Generated images from Cloudflare FLUX
 images/
+
+# Generated blog metadata sidecars and logs
+*.meta.json
+*.log
 
 # ── OS / editor ─────────────────────────────────────────────────────────────────
 .DS_Store
@@ -49,5 +53,6 @@ Thumbs.db
 
 # ── Testing / coverage ─────────────────────────────────────────────────────────
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/

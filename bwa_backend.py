@@ -923,7 +923,14 @@ def worker_node(payload: dict) -> dict:
         expected_output_tokens=min(900, max(350, int(task.target_words * 2))),
     )
 
-    section_md = _clean_section_markdown(resp.content, task.title)
+    raw_text = str(getattr(resp, "content", "") or "").strip()
+    if not raw_text:
+        raise ProviderError("groq", f"[worker_{task.id}] Received empty content for section {task.title!r}.")
+    rm = getattr(resp, "response_metadata", None) or {}
+    if isinstance(rm, dict) and rm.get("finish_reason") == "length":
+        logger.warning("[worker_%s] Response hit max_tokens limit; section may be truncated.", task.id)
+
+    section_md = _clean_section_markdown(raw_text, task.title)
     return {"sections": [(task.id, section_md)]}
 
 

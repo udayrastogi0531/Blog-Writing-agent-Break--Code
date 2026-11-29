@@ -1,17 +1,21 @@
 """Tests for worker markdown post-processing and reducer helpers."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from bwa_backend import (
     EvidenceItem,
     Plan,
+    ProviderError,
     Task,
     ValidationError,
     _clean_section_markdown,
     generate_and_place_images,
     load_blog_metadata,
     merge_content,
+    worker_node,
 )
 
 
@@ -72,3 +76,20 @@ def test_generate_and_place_images_writes_metadata_sidecar(monkeypatch, tmp_path
     assert loaded is not None
     assert loaded["plan"]["blog_title"] == "Sidecar Test"
     assert loaded["evidence"][0]["url"] == "https://example.com"
+
+
+def test_worker_node_rejects_empty_groq_response(monkeypatch):
+    monkeypatch.setattr("bwa_backend.get_llm", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        "bwa_backend._invoke_groq",
+        lambda *a, **kw: SimpleNamespace(content="   ", response_metadata={}),
+    )
+    payload = {
+        "task": Task(id=1, title="Intro", goal="g", bullets=["1", "2", "3"], target_words=150).model_dump(),
+        "blog_meta": {"blog_title": "T", "audience": "A", "tone": "C", "blog_kind": "explainer", "constraints": []},
+        "mode": "closed_book",
+        "as_of": "2026-11-30",
+        "evidence": [],
+    }
+    with pytest.raises(ProviderError):
+        worker_node(payload)

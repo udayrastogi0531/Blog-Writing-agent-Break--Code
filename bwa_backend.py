@@ -89,6 +89,18 @@ _token_history: deque[tuple[float, int]] = deque()
 _node_token_stats: dict[str, dict[str, int]] = {}
 
 
+def reset_token_stats() -> None:
+    """Clear per-run node token statistics in a thread-safe manner."""
+    with _rate_lock:
+        _node_token_stats.clear()
+
+
+def get_token_stats() -> dict[str, dict[str, int]]:
+    """Return a shallow copy of per-node token stats from the latest run."""
+    with _rate_lock:
+        return {k: dict(v) for k, v in _node_token_stats.items()}
+
+
 def _truncate(text: Optional[str], max_chars: int) -> str:
     if not text:
         return ""
@@ -181,10 +193,11 @@ def _invoke_groq(runnable: Any, messages: List[BaseMessage], node_name: str, exp
         "\n".join(str(getattr(m, "content", "")) for m in safe_messages)
     )
     est_total = est_in_tokens + min(expected_output_tokens, _MAX_COMPLETION_TOKENS)
-    _node_token_stats[node_name] = {
-        "input_chars": total_chars,
-        "est_input_tokens": est_in_tokens,
-    }
+    with _rate_lock:
+        _node_token_stats[node_name] = {
+            "input_chars": total_chars,
+            "est_input_tokens": est_in_tokens,
+        }
     logger.info("[%s] input_chars=%d, est_input_tokens~=%d", node_name, total_chars, est_in_tokens)
 
     max_attempts = 4
@@ -486,6 +499,7 @@ def validate_run_inputs(topic: str, as_of: Optional[str]) -> tuple[str, str]:
 
 
 def router_node(state: State) -> dict:
+    reset_token_stats()
     clean_topic, clean_as_of = validate_run_inputs(state.get("topic", ""), state.get("as_of", ""))
     decision = _invoke_structured(
         RouterDecision,

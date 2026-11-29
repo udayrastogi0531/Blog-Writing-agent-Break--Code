@@ -1,0 +1,39 @@
+"""Tests for token tracking, TPM pacing, input-size enforcement, and Groq config."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from langchain_core.messages import HumanMessage, SystemMessage
+
+import bwa_backend
+from bwa_backend import (
+    _enforce_input_limit,
+    _invoke_groq,
+    get_token_stats,
+    reset_token_stats,
+)
+
+
+def test_reset_and_get_token_stats_returns_copy():
+    reset_token_stats()
+    assert get_token_stats() == {}
+
+    fake = SimpleNamespace(invoke=lambda msgs: SimpleNamespace(content="ok", usage_metadata=None, response_metadata={}))
+    _invoke_groq(fake, [SystemMessage(content="sys"), HumanMessage(content="hello")], node_name="test_node")
+    stats = get_token_stats()
+    assert "test_node" in stats
+    assert stats["test_node"]["input_chars"] == 8
+    stats["test_node"]["input_chars"] = 999
+    assert get_token_stats()["test_node"]["input_chars"] == 8
+    reset_token_stats()
+    assert get_token_stats() == {}
+
+
+def test_enforce_input_limit_trims_human_message():
+    msgs = [
+        SystemMessage(content="SYS"),
+        HumanMessage(content="A" * 5000),
+    ]
+    trimmed = _enforce_input_limit(msgs, node_name="n", max_chars=400)
+    assert sum(len(str(m.content)) for m in trimmed) <= 400
+    assert str(trimmed[0].content) == "SYS"

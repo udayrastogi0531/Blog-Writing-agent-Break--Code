@@ -1127,6 +1127,17 @@ _CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 _CF_TIMEOUT = 90  # seconds
 
 
+def _detect_image_extension(img_bytes: bytes) -> Optional[str]:
+    """Return 'png', 'jpg', or 'webp' from magic bytes, or None if unrecognized."""
+    if img_bytes[:4] == b"\x89PNG":
+        return "png"
+    if img_bytes[:2] == b"\xff\xd8":
+        return "jpg"
+    if img_bytes[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
 def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
     """
     Generate an image via Cloudflare Workers AI (FLUX.1 schnell).
@@ -1199,10 +1210,7 @@ def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
     except Exception as exc:
         raise ProviderError("cloudflare", f"Failed to base64-decode image: {exc}") from exc
 
-    is_png = img_bytes[:4] == b"\x89PNG"
-    is_jpg = img_bytes[:2] == b"\xff\xd8"
-    is_webp = img_bytes[8:12] == b"WEBP"
-    if not (is_png or is_jpg or is_webp):
+    if _detect_image_extension(img_bytes) is None:
         raise ProviderError(
             "cloudflare",
             f"Data does not look like a valid image (first 16 bytes: {img_bytes[:16].hex()}).",
@@ -1275,12 +1283,31 @@ def generate_and_place_images(state: State) -> dict:
         placeholder = spec["placeholder"]
         filename = safe_image_filename(spec.get("filename", ""))
         out_path = resolve_safe_path(images_dir, filename)
+        stem = Path(filename).stem
+        existing_match = next(
+            (
+                resolve_safe_path(images_dir, f"{stem}.{ext}")
+                for ext in ("png", "jpg", "jpeg", "webp")
+                if resolve_safe_path(images_dir, f"{stem}.{ext}").exists()
+            ),
+            None,
+        )
 
         if out_path.exists():
+            logger.info("[generate_and_place_images] Reusing existing image: %s", out_path)
+        elif existing_match is not None:
+            out_path = existing_match
+            filename = existing_match.name
+            spec["filename"] = filename
             logger.info("[generate_and_place_images] Reusing existing image: %s", out_path)
         else:
             try:
                 img_bytes = _cloudflare_generate_image_bytes(spec["prompt"])
+                real_ext = _detect_image_extension(img_bytes)
+                if real_ext and Path(filename).suffix.lower() != f".{real_ext}":
+                    filename = f"{stem}.{real_ext}"
+                    spec["filename"] = filename
+                    out_path = resolve_safe_path(images_dir, filename)
                 out_path.write_bytes(img_bytes)
                 logger.info("[generate_and_place_images] Saved %s (%d bytes)", out_path, len(img_bytes))
             except Exception as exc:

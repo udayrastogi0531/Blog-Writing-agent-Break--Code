@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TypedDict, List, Optional, Literal, Annotated, Any
 
 import requests
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
@@ -289,6 +289,13 @@ class Task(BaseModel):
     requires_citations: bool = False
     requires_code: bool = False
 
+    @field_validator("target_words")
+    @classmethod
+    def _validate_target_words(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("target_words must be positive")
+        return max(100, min(v, 800))
+
 
 class Plan(BaseModel):
     blog_title: str
@@ -296,7 +303,16 @@ class Plan(BaseModel):
     tone: str
     blog_kind: Literal["explainer", "tutorial", "news_roundup", "comparison", "system_design"] = "explainer"
     constraints: List[str] = Field(default_factory=list)
-    tasks: List[Task]
+    tasks: List[Task] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def _normalize_task_ids(self) -> "Plan":
+        seen: set[int] = set()
+        needs_renumber = any(t.id <= 0 or (t.id in seen or seen.add(t.id)) for t in self.tasks)
+        if needs_renumber:
+            for idx, t in enumerate(self.tasks, 1):
+                t.id = idx
+        return self
 
 
 class EvidenceItem(BaseModel):

@@ -11,7 +11,7 @@ import time
 from collections import deque
 from datetime import date, timedelta
 from pathlib import Path
-from typing import TypedDict, List, Optional, Literal, Annotated, Any
+from typing import TypedDict, List, Optional, Literal, Annotated, Any, NotRequired
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
@@ -420,6 +420,7 @@ class State(TypedDict):
     sections: Annotated[List[tuple[int, str]], operator.add]  # (task_id, section_md)
 
     # reducer/image
+    generate_images: NotRequired[bool]
     merged_md: str
     md_with_placeholders: str
     image_specs: List[dict]
@@ -1097,6 +1098,9 @@ def _insert_placeholders_into_markdown(merged_md: str, image_plan: GlobalImagePl
 
 def decide_images(state: State) -> dict:
     merged_md = state["merged_md"]
+    if state.get("generate_images", True) is False:
+        logger.info("[decide_images] Skipping image planning (generate_images=False).")
+        return {"md_with_placeholders": merged_md, "image_specs": []}
     plan = state["plan"]
     assert plan is not None
 

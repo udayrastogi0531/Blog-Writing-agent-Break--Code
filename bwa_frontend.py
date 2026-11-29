@@ -15,7 +15,7 @@ import streamlit as st
 # -----------------------------
 # Import your compiled LangGraph app
 # -----------------------------
-from bwa_backend import app, get_images_dir, get_output_dir, load_blog_metadata
+from bwa_backend import app, get_images_dir, get_output_dir, load_blog_metadata, validate_config
 from bwa_utils import safe_slug
 
 
@@ -254,7 +254,14 @@ def render_app() -> None:
         st.header("Generate New Blog")
         topic = st.text_area("Topic", height=120)
         as_of = st.date_input("As-of date", value=date.today())
+        enable_images = st.checkbox("Generate AI Images (Cloudflare FLUX)", value=True)
         run_btn = st.button("🚀 Generate Blog", type="primary")
+
+        with st.expander("Provider status", expanded=False):
+            cfg = validate_config()
+            st.write(f"- **Groq LLM:** {'✅ Configured' if cfg['groq_configured'] else '❌ Missing'} (`{cfg['groq_model']}`)")
+            st.write(f"- **Tavily Search:** {'✅ Configured' if cfg['tavily_configured'] else '⚠️ Optional / Missing'}")
+            st.write(f"- **Cloudflare FLUX:** {'✅ Configured' if cfg['cloudflare_configured'] else '⚠️ Optional / Missing'}")
 
         st.divider()
         st.subheader("Past blogs")
@@ -323,6 +330,7 @@ def render_app() -> None:
             "merged_md": "",
             "md_with_placeholders": "",
             "image_specs": [],
+            "generate_images": enable_images,
             "final": "",
         }
 

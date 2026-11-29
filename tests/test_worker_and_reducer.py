@@ -15,6 +15,7 @@ from bwa_backend import (
     ValidationError,
     _clean_section_markdown,
     _insert_placeholders_into_markdown,
+    decide_images,
     generate_and_place_images,
     load_blog_metadata,
     merge_content,
@@ -109,3 +110,9 @@ def test_insert_placeholders_avoids_fallback_heading_collisions():
     out = _insert_placeholders_into_markdown(merged, plan)
     assert out.index("[[IMAGE_1]]") < out.index("## Beta")
     assert out.index("## Beta") < out.index("[[IMAGE_2]]")
+
+
+def test_decide_images_skips_llm_when_disabled(monkeypatch):
+    monkeypatch.setattr("bwa_backend._invoke_structured", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call LLM")))
+    res = decide_images({"merged_md": "# Hi\n\nBody", "generate_images": False})
+    assert res == {"md_with_placeholders": "# Hi\n\nBody", "image_specs": []}

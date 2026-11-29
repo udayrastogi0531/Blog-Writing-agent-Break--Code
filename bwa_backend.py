@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import operator
 import os
@@ -1078,6 +1079,45 @@ def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
 
 
 # -------------------------------------------------------
+# Metadata sidecar persistence for Past Blogs
+# -------------------------------------------------------
+def _save_blog_metadata(output_dir: Path, slug: str, state: State) -> None:
+    """Save non-secret run metadata (plan, evidence, image_specs) next to the .md file."""
+    try:
+        plan_obj = state.get("plan")
+        plan_data = plan_obj.model_dump() if hasattr(plan_obj, "model_dump") else plan_obj
+        ev_list = [
+            e.model_dump() if hasattr(e, "model_dump") else e
+            for e in (state.get("evidence") or [])
+        ]
+        meta = {
+            "topic": state.get("topic", ""),
+            "mode": state.get("mode", ""),
+            "as_of": state.get("as_of", ""),
+            "plan": plan_data,
+            "evidence": ev_list,
+            "image_specs": state.get("image_specs") or [],
+        }
+        meta_path = resolve_safe_path(output_dir, f"{slug}.meta.json")
+        meta_path.write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Failed to write metadata sidecar for %s: %s", slug, exc)
+
+
+def load_blog_metadata(md_path: Path) -> Optional[dict]:
+    """Load optional .meta.json sidecar corresponding to a saved .md blog file."""
+    meta_path = md_path.with_suffix(".meta.json")
+    if not meta_path.exists() or not meta_path.is_file():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.warning("Could not parse metadata sidecar %s: %s", meta_path, exc)
+        return None
+
+
+# -------------------------------------------------------
 # generate_and_place_images
 # -------------------------------------------------------
 def generate_and_place_images(state: State) -> dict:
@@ -1087,10 +1127,12 @@ def generate_and_place_images(state: State) -> dict:
     md = state.get("md_with_placeholders") or state["merged_md"]
     image_specs = (state.get("image_specs", []) or [])[:3]
     output_dir = get_output_dir()
+    slug = _safe_slug(plan.blog_title)
 
     if not image_specs:
-        filename = f"{_safe_slug(plan.blog_title)}.md"
+        filename = f"{slug}.md"
         resolve_safe_path(output_dir, filename).write_text(md, encoding="utf-8")
+        _save_blog_metadata(output_dir, slug, state)
         return {"final": md}
 
     images_dir = get_images_dir()
@@ -1122,8 +1164,9 @@ def generate_and_place_images(state: State) -> dict:
         img_md = f"![{spec['alt']}](images/{filename})\n*{spec['caption']}*"
         md = md.replace(placeholder, img_md)
 
-    filename = f"{_safe_slug(plan.blog_title)}.md"
+    filename = f"{slug}.md"
     resolve_safe_path(output_dir, filename).write_text(md, encoding="utf-8")
+    _save_blog_metadata(output_dir, slug, state)
     return {"final": md}
 
 

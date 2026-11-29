@@ -3,7 +3,16 @@ from __future__ import annotations
 
 import pytest
 
-from bwa_backend import Plan, Task, ValidationError, _clean_section_markdown, merge_content
+from bwa_backend import (
+    EvidenceItem,
+    Plan,
+    Task,
+    ValidationError,
+    _clean_section_markdown,
+    generate_and_place_images,
+    load_blog_metadata,
+    merge_content,
+)
 
 
 def test_clean_section_markdown_strips_outer_fence_and_normalizes_h1():
@@ -34,3 +43,32 @@ def test_merge_content_orders_sections_and_rejects_empty():
 
     with pytest.raises(ValidationError):
         merge_content({"plan": plan, "sections": []})
+
+
+def test_generate_and_place_images_writes_metadata_sidecar(monkeypatch, tmp_path):
+    monkeypatch.setenv("BWA_OUTPUT_DIR", str(tmp_path))
+    plan = Plan(
+        blog_title="Sidecar Test",
+        audience="Devs",
+        tone="Clear",
+        tasks=[Task(id=1, title="Intro", goal="g", bullets=["1", "2", "3"], target_words=150)],
+    )
+    state = {
+        "topic": "Sidecar Test",
+        "mode": "closed_book",
+        "as_of": "2026-11-30",
+        "plan": plan,
+        "evidence": [EvidenceItem(title="Ref", url="https://example.com")],
+        "merged_md": "# Sidecar Test\n\n## Intro\n\nBody.",
+        "md_with_placeholders": "# Sidecar Test\n\n## Intro\n\nBody.",
+        "image_specs": [],
+    }
+    res = generate_and_place_images(state)
+    md_path = tmp_path / "sidecar_test.md"
+    assert md_path.exists()
+    assert res["final"].startswith("# Sidecar Test")
+
+    loaded = load_blog_metadata(md_path)
+    assert loaded is not None
+    assert loaded["plan"]["blog_title"] == "Sidecar Test"
+    assert loaded["evidence"][0]["url"] == "https://example.com"

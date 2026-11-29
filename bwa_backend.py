@@ -723,17 +723,25 @@ def _rank_and_cap_raw_results(raw: List[dict], max_items: int = MAX_UNIQUE_RAW_R
 
 def research_node(state: State) -> dict:
     queries = (state.get("queries") or [])[:MAX_RESEARCH_QUERIES]
+    mode = state.get("mode", "hybrid")
+
+    if not _strip_env_val(os.getenv("TAVILY_API_KEY")):
+        if mode == "hybrid":
+            logger.warning("[research_node] TAVILY_API_KEY is not set; skipping research in hybrid mode.")
+            return {"evidence": []}
+        raise ConfigurationError("TAVILY_API_KEY is required for open_book research mode.")
+
     raw: List[dict] = []
     errors: List[str] = []
 
     for q in queries:
         try:
             raw.extend(_tavily_search(q, max_results=MAX_TAVILY_RESULTS_PER_QUERY))
-        except RuntimeError as exc:
+        except BlogWriterError as exc:
             errors.append(str(exc))
 
     if errors and not raw:
-        raise RuntimeError("All Tavily searches failed. First error: " + errors[0])
+        raise ProviderError("tavily", "All Tavily searches failed. First error: " + errors[0])
     if errors:
         logger.warning("[research_node] some searches failed: %s", errors)
 

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import bwa_backend
-from bwa_backend import ProviderError, _normalize_url, _rank_and_cap_raw_results, _tavily_search
+from bwa_backend import ConfigurationError, ProviderError, _normalize_url, _rank_and_cap_raw_results, _tavily_search, research_node
 
 
 def test_tavily_search_uses_tavily_client_and_truncates(monkeypatch):
@@ -70,3 +70,12 @@ def test_rank_and_cap_raw_results_prefers_higher_score_and_recency():
     ]
     ranked = _rank_and_cap_raw_results(items, max_items=2)
     assert [r["url"] for r in ranked] == ["https://b.com/2", "https://a.com/1"]
+
+
+def test_research_node_degrades_gracefully_in_hybrid_without_tavily_key(monkeypatch):
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    res = research_node({"queries": ["langgraph"], "mode": "hybrid", "as_of": "2026-11-30", "recency_days": 45})
+    assert res == {"evidence": []}
+
+    with pytest.raises(ConfigurationError):
+        research_node({"queries": ["langgraph"], "mode": "open_book", "as_of": "2026-11-30", "recency_days": 7})

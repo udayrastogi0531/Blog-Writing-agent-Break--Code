@@ -46,3 +46,14 @@ def test_backend_imports_cleanly_without_groq_key(monkeypatch):
     finally:
         if saved is not None:
             sys.modules["bwa_backend"] = saved
+
+
+def test_configurable_output_and_images_dirs(monkeypatch, tmp_path):
+    out_dir = tmp_path / "blogs"
+    img_dir = tmp_path / "assets"
+    monkeypatch.setenv("BWA_OUTPUT_DIR", str(out_dir))
+    monkeypatch.setenv("BWA_IMAGES_DIR", str(img_dir))
+
+    assert bwa_backend.get_output_dir() == out_dir
+    assert out_dir.exists()
+    assert bwa_backend.get_images_dir() == img_dir

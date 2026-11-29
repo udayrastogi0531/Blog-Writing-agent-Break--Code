@@ -15,7 +15,7 @@ import streamlit as st
 # -----------------------------
 # Import your compiled LangGraph app
 # -----------------------------
-from bwa_backend import app
+from bwa_backend import app, get_images_dir, get_output_dir
 from bwa_utils import safe_slug
 
 
@@ -136,7 +136,10 @@ _CAPTION_LINE_RE = re.compile(r"^\*(?P<cap>.+)\*$")
 
 def _resolve_image_path(src: str) -> Path:
     src = src.strip().lstrip("./")
-    return Path(src).resolve()
+    direct = Path(src).resolve()
+    if direct.exists():
+        return direct
+    return (get_images_dir() / Path(src).name).resolve()
 
 
 def render_markdown_with_local_images(md: str):
@@ -198,8 +201,8 @@ def render_markdown_with_local_images(md: str):
 # Past blogs helpers
 # -----------------------------
 def list_past_blogs() -> List[Path]:
-    cwd = Path(".")
-    files = [p for p in cwd.glob("*.md") if p.is_file()]
+    cwd = get_output_dir()
+    files = [p for p in cwd.glob("*.md") if p.is_file() and p.name.upper() != "README.MD"]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files
 
@@ -430,7 +433,7 @@ if out:
                 mime="text/markdown",
             )
 
-            bundle = bundle_zip(final_md, md_filename, Path("images"))
+            bundle = bundle_zip(final_md, md_filename, get_images_dir())
             st.download_button(
                 "📦 Download Bundle (MD + images)",
                 data=bundle,
@@ -442,7 +445,7 @@ if out:
     with tab_images:
         st.subheader("Images")
         specs = out.get("image_specs") or []
-        images_dir = Path("images")
+        images_dir = get_images_dir()
 
         if not specs and not images_dir.exists():
             st.info("No images generated for this blog.")

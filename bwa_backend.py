@@ -354,6 +354,21 @@ _GROQ_MODEL = _strip_env_val(os.getenv("GROQ_MODEL")) or _DEFAULT_GROQ_MODEL
 _GROQ_API_KEY = _strip_env_val(os.getenv("GROQ_API_KEY"))
 
 
+def get_output_dir() -> Path:
+    """Return directory for generated markdown files (defaults to cwd)."""
+    raw = _strip_env_val(os.getenv("BWA_OUTPUT_DIR")) or "."
+    out_dir = Path(raw)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def get_images_dir() -> Path:
+    """Return directory for generated images (defaults to 'images')."""
+    raw = _strip_env_val(os.getenv("BWA_IMAGES_DIR")) or "images"
+    img_dir = Path(raw)
+    return img_dir
+
+
 def validate_config() -> dict[str, Any]:
     """
     Inspect provider environment readiness without exposing secret values.
@@ -994,14 +1009,15 @@ def generate_and_place_images(state: State) -> dict:
 
     md = state.get("md_with_placeholders") or state["merged_md"]
     image_specs = (state.get("image_specs", []) or [])[:3]
+    output_dir = get_output_dir()
 
     if not image_specs:
         filename = f"{_safe_slug(plan.blog_title)}.md"
-        resolve_safe_path(Path("."), filename).write_text(md, encoding="utf-8")
+        resolve_safe_path(output_dir, filename).write_text(md, encoding="utf-8")
         return {"final": md}
 
-    images_dir = Path("images")
-    images_dir.mkdir(exist_ok=True)
+    images_dir = get_images_dir()
+    images_dir.mkdir(parents=True, exist_ok=True)
 
     for spec in image_specs:
         placeholder = spec["placeholder"]
@@ -1030,7 +1046,7 @@ def generate_and_place_images(state: State) -> dict:
         md = md.replace(placeholder, img_md)
 
     filename = f"{_safe_slug(plan.blog_title)}.md"
-    resolve_safe_path(Path("."), filename).write_text(md, encoding="utf-8")
+    resolve_safe_path(output_dir, filename).write_text(md, encoding="utf-8")
     return {"final": md}
 
 

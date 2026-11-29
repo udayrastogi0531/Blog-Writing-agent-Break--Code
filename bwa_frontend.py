@@ -15,7 +15,7 @@ import streamlit as st
 # -----------------------------
 # Import your compiled LangGraph app
 # -----------------------------
-from bwa_backend import app, get_images_dir, get_output_dir
+from bwa_backend import app, get_images_dir, get_output_dir, load_blog_metadata
 from bwa_utils import safe_slug
 
 
@@ -221,6 +221,19 @@ def extract_title_from_md(md: str, fallback: str) -> str:
     return fallback
 
 
+def build_loaded_blog_state(md_path: Path) -> Dict[str, Any]:
+    """Load markdown and optional .meta.json sidecar into a session output dict."""
+    md_text = read_md_file(md_path)
+    meta = load_blog_metadata(md_path) or {}
+    return {
+        "plan": meta.get("plan"),
+        "evidence": meta.get("evidence") or [],
+        "image_specs": meta.get("image_specs") or [],
+        "final": md_text,
+        "loaded_from": md_path.name,
+    }
+
+
 def _has_streamlit_context() -> bool:
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
@@ -273,16 +286,12 @@ def render_app() -> None:
 
             if st.button("📂 Load selected blog"):
                 if selected_md_file:
-                    md_text = read_md_file(selected_md_file)
-                    st.session_state["last_out"] = {
-                        "plan": None,
-                        "evidence": [],
-                        "image_specs": [],
-                        "final": md_text,
-                    }
+                    loaded = build_loaded_blog_state(selected_md_file)
+                    st.session_state["last_out"] = loaded
                     st.session_state["topic_prefill"] = extract_title_from_md(
-                        md_text, selected_md_file.stem
+                        loaded["final"], selected_md_file.stem
                     )
+                    st.caption(f"Loaded `{selected_md_file.name}`")
 
     if "last_out" not in st.session_state:
         st.session_state["last_out"] = None

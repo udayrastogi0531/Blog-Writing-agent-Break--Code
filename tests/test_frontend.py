@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import pytest
 
 import bwa_frontend
 from bwa_frontend import (
+    build_loaded_blog_state,
     bundle_zip,
     extract_blog_image_paths,
     extract_progress_summary,
@@ -83,3 +85,22 @@ def test_bundle_zip_includes_only_referenced_images(tmp_path):
     with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
         names = set(zf.namelist())
     assert names == {"title.md", "images/used.png"}
+
+
+def test_build_loaded_blog_state_restores_sidecar_and_handles_legacy(tmp_path):
+    legacy = tmp_path / "old.md"
+    legacy.write_text("# Old Blog\n\nBody.", encoding="utf-8")
+    old_state = build_loaded_blog_state(legacy)
+    assert old_state["plan"] is None
+    assert old_state["evidence"] == []
+    assert old_state["final"].startswith("# Old Blog")
+
+    rich = tmp_path / "new.md"
+    rich.write_text("# New Blog\n\nBody.", encoding="utf-8")
+    rich.with_suffix(".meta.json").write_text(
+        json.dumps({"plan": {"blog_title": "New Blog"}, "evidence": [{"title": "E", "url": "https://e.com"}], "image_specs": []}),
+        encoding="utf-8",
+    )
+    new_state = build_loaded_blog_state(rich)
+    assert new_state["plan"]["blog_title"] == "New Blog"
+    assert len(new_state["evidence"]) == 1

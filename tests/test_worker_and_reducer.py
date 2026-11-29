@@ -7,11 +7,14 @@ import pytest
 
 from bwa_backend import (
     EvidenceItem,
+    GlobalImagePlan,
+    ImageSpec,
     Plan,
     ProviderError,
     Task,
     ValidationError,
     _clean_section_markdown,
+    _insert_placeholders_into_markdown,
     generate_and_place_images,
     load_blog_metadata,
     merge_content,
@@ -93,3 +96,16 @@ def test_worker_node_rejects_empty_groq_response(monkeypatch):
     }
     with pytest.raises(ProviderError):
         worker_node(payload)
+
+
+def test_insert_placeholders_avoids_fallback_heading_collisions():
+    merged = "# Title\n\n## Alpha\n\nText A.\n\n## Beta\n\nText B.\n"
+    img1 = ImageSpec(placeholder="[[IMAGE_1]]", filename="a.png", alt="a", caption="a", prompt="a")
+    img2 = ImageSpec(placeholder="[[IMAGE_2]]", filename="b.png", alt="b", caption="b", prompt="b")
+    plan = GlobalImagePlan(
+        md_with_placeholders="## MissingOne\n[[IMAGE_1]]\n## MissingTwo\n[[IMAGE_2]]",
+        images=[img1, img2],
+    )
+    out = _insert_placeholders_into_markdown(merged, plan)
+    assert out.index("[[IMAGE_1]]") < out.index("## Beta")
+    assert out.index("## Beta") < out.index("[[IMAGE_2]]")

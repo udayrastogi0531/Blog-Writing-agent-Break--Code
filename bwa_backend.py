@@ -1065,6 +1065,7 @@ def _insert_placeholders_into_markdown(merged_md: str, image_plan: GlobalImagePl
                 placeholder_to_heading[spec.placeholder] = last_heading or ""
 
     result_md = merged_md
+    used_headings: set[str] = set()
     for spec in images:
         ph = spec.placeholder
         if ph in result_md:
@@ -1072,19 +1073,24 @@ def _insert_placeholders_into_markdown(merged_md: str, image_plan: GlobalImagePl
         heading = placeholder_to_heading.get(ph, "")
         inserted = False
         if heading:
-            # Match heading case-insensitively on its own line
-            pattern = re.compile(rf"(^#{{1,3}}\s+{re.escape(heading.lstrip('#').strip())}\s*$)", re.MULTILINE | re.IGNORECASE)
+            clean_h = heading.lstrip("#").strip()
+            pattern = re.compile(rf"(^#{{1,4}}\s+{re.escape(clean_h)}\s*$)", re.MULTILINE | re.IGNORECASE)
             if pattern.search(result_md):
                 result_md = pattern.sub(rf"\1\n\n{ph}", result_md, count=1)
+                used_headings.add(clean_h.lower())
                 inserted = True
         if not inserted:
-            # Fallback: insert after the first ## heading not yet paired, or append
-            m = re.search(r"(^##\s+.+$)", result_md, re.MULTILINE)
-            if m:
-                pos = m.end()
-                result_md = result_md[:pos] + f"\n\n{ph}" + result_md[pos:]
-            else:
-                result_md = result_md.rstrip() + f"\n\n{ph}\n"
+            # Fallback: pick the first ## heading not yet paired with an image
+            for m in re.finditer(r"^##\s+(.+)$", result_md, re.MULTILINE):
+                h_text = m.group(1).strip().lower()
+                if h_text not in used_headings:
+                    pos = m.end()
+                    result_md = result_md[:pos] + f"\n\n{ph}" + result_md[pos:]
+                    used_headings.add(h_text)
+                    inserted = True
+                    break
+        if not inserted:
+            result_md = result_md.rstrip() + f"\n\n{ph}\n"
 
     return result_md
 

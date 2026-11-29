@@ -22,8 +22,6 @@ from bwa_utils import safe_slug
 # -----------------------------
 # Helpers
 # -----------------------------
-
-
 def bundle_zip(md_text: str, md_filename: str, images_dir: Path) -> bytes:
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -47,42 +45,27 @@ def images_zip(images_dir: Path) -> Optional[bytes]:
 
 
 # -----------------------------
-# Graph streaming — FIXED to avoid double execution
+# Graph streaming — single execution
 # -----------------------------
 def run_graph_once(graph_app, inputs: Dict[str, Any]):
     """
-    Stream the graph progress AND capture the final state in a single execution.
+    Stream graph progress AND capture the final state in a single execution.
 
     Yields:
         ("update", node_name: str, partial_state: dict)   — after each node completes
         ("final",  None,          final_state: dict)       — once, at the very end
 
-    The graph is executed EXACTLY once; `invoke()` is never called separately.
-    Strategy: stream with stream_mode="updates" and accumulate state incrementally.
-    The last value snapshot is returned as the final state via a second stream pass
-    using stream_mode="values" only if "updates" mode doesn't expose the full state.
-    We use a single stream_mode="values" pass which yields the full state after
-    every node — the last yielded value IS the final state.
+    The graph is executed EXACTLY once; runtime/provider errors inside stream()
+    propagate immediately without falling back to a duplicate invoke().
     """
-    final_state: Dict[str, Any] = {}
-    last_node: Optional[str] = None
-
-    # --- Primary strategy: stream_mode="values" ---
-    # Each step yields the FULL accumulated state; the last step IS the final answer.
-    # We also track node names by looking at updates in a parallel "updates" stream.
-    # To avoid two executions, we use a single "updates" stream and manually
-    # accumulate state from the partial dicts it emits.
-
-    accumulated: Dict[str, Any] = dict(inputs)  # start from inputs
+    accumulated: Dict[str, Any] = dict(inputs)
     stream_started = False
 
     try:
         for step in graph_app.stream(inputs, stream_mode="updates"):
             stream_started = True
-            # step is {node_name: {key: value, ...}}
             if isinstance(step, dict):
                 for node_name, node_output in step.items():
-                    last_node = node_name
                     if isinstance(node_output, dict):
                         for k, v in node_output.items():
                             if k == "sections" and node_name == "worker" and isinstance(v, list):
@@ -90,7 +73,6 @@ def run_graph_once(graph_app, inputs: Dict[str, Any]):
                             else:
                                 accumulated[k] = v
                     yield ("update", node_name, dict(accumulated))
-        # Stream finished — accumulated IS the final state
         yield ("final", None, accumulated)
         return
     except (NotImplementedError, AttributeError, TypeError) as stream_err:
@@ -99,7 +81,7 @@ def run_graph_once(graph_app, inputs: Dict[str, Any]):
     except Exception as exec_err:
         raise RuntimeError(f"Graph execution failed: {exec_err}") from exec_err
 
-    # --- Fallback: single invoke() only when streaming is unsupported ---
+    # Fallback: single invoke() only when streaming is unsupported
     try:
         final = graph_app.invoke(inputs)
         yield ("final", None, final)
@@ -219,274 +201,262 @@ def extract_title_from_md(md: str, fallback: str) -> str:
     return fallback
 
 
+def _has_streamlit_context() -> bool:
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+        return get_script_run_ctx() is not None
+    except Exception:
+        return False
+
+
 # -----------------------------
 # Streamlit UI
 # -----------------------------
-st.set_page_config(page_title="LangGraph Blog Writer", layout="wide")
-st.title("Blog Writing Agent")
+def render_app() -> None:
+    st.set_page_config(page_title="LangGraph Blog Writer", layout="wide")
+    st.title("Blog Writing Agent")
 
-with st.sidebar:
-    st.header("Generate New Blog")
-    topic = st.text_area("Topic", height=120)
-    as_of = st.date_input("As-of date", value=date.today())
-    run_btn = st.button("🚀 Generate Blog", type="primary")
+    with st.sidebar:
+        st.header("Generate New Blog")
+        topic = st.text_area("Topic", height=120)
+        as_of = st.date_input("As-of date", value=date.today())
+        run_btn = st.button("🚀 Generate Blog", type="primary")
 
-    st.divider()
-    st.subheader("Past blogs")
+        st.divider()
+        st.subheader("Past blogs")
 
-    past_files = list_past_blogs()
-    if not past_files:
-        st.caption("No saved blogs found (*.md in current folder).")
-        selected_md_file = None
-    else:
-        options: List[str] = []
-        file_by_label: Dict[str, Path] = {}
-        for p in past_files[:50]:
-            try:
-                md_text = read_md_file(p)
-                title = extract_title_from_md(md_text, p.stem)
-            except Exception:
-                title = p.stem
-            label = f"{title}  ·  {p.name}"
-            options.append(label)
-            file_by_label[label] = p
-
-        selected_label = st.radio(
-            "Select a blog to load",
-            options=options,
-            index=0,
-            label_visibility="collapsed",
-        )
-        selected_md_file = file_by_label.get(selected_label)
-
-        if st.button("📂 Load selected blog"):
-            if selected_md_file:
-                md_text = read_md_file(selected_md_file)
-                st.session_state["last_out"] = {
-                    "plan": None,
-                    "evidence": [],
-                    "image_specs": [],
-                    "final": md_text,
-                }
-                st.session_state["topic_prefill"] = extract_title_from_md(
-                    md_text, selected_md_file.stem
-                )
-
-# Topic prefill hint (non-mutating)
-if "topic_prefill" in st.session_state and isinstance(
-    st.session_state["topic_prefill"], str
-):
-    pass
-
-# Storage for latest run
-if "last_out" not in st.session_state:
-    st.session_state["last_out"] = None
-
-# Storage for logs across reruns
-if "logs" not in st.session_state:
-    st.session_state["logs"] = []
-
-# Tabs
-tab_plan, tab_evidence, tab_preview, tab_images, tab_logs = st.tabs(
-    ["🧩 Plan", "🔎 Evidence", "📝 Markdown Preview", "🖼️ Images", "🧾 Logs"]
-)
-
-# -----------------------------
-# Run the graph — single execution, no double invoke()
-# -----------------------------
-if run_btn:
-    if not topic.strip():
-        st.warning("Please enter a topic.")
-        st.stop()
-
-    # Clear logs for this run
-    st.session_state["logs"] = []
-
-    inputs: Dict[str, Any] = {
-        "topic": topic.strip(),
-        "mode": "",
-        "needs_research": False,
-        "queries": [],
-        "evidence": [],
-        "plan": None,
-        "as_of": as_of.isoformat(),
-        "recency_days": 7,
-        "sections": [],
-        "merged_md": "",
-        "md_with_placeholders": "",
-        "image_specs": [],
-        "final": "",
-    }
-
-    status = st.status("Running graph…", expanded=True)
-    progress_area = st.empty()
-
-    try:
-        for kind, node_name, state_snapshot in run_graph_once(app, inputs):
-            if kind == "update":
-                status.write(f"➡️ Node: `{node_name}`")
-                summary = extract_progress_summary(state_snapshot)
-                progress_area.json(summary)
-                log_entry = f"[update:{node_name}] {json.dumps(summary, default=str)}"
-                st.session_state["logs"].append(log_entry)
-
-            elif kind == "final":
-                st.session_state["last_out"] = state_snapshot
-                status.update(label="✅ Done", state="complete", expanded=False)
-                st.session_state["logs"].append("[final] Graph completed successfully.")
-
-    except Exception as exc:
-        status.update(label="❌ Error", state="error", expanded=True)
-        st.error(f"Graph execution failed: {exc}")
-        st.session_state["logs"].append(f"[ERROR] {exc}")
-
-
-# -----------------------------
-# Render last result (if any)
-# -----------------------------
-out = st.session_state.get("last_out")
-if out:
-    # --- Plan tab ---
-    with tab_plan:
-        st.subheader("Plan")
-        plan_obj = out.get("plan")
-        if not plan_obj:
-            st.info("No plan found in output.")
+        past_files = list_past_blogs()
+        if not past_files:
+            st.caption("No saved blogs found (*.md in output folder).")
+            selected_md_file = None
         else:
-            if hasattr(plan_obj, "model_dump"):
-                plan_dict = plan_obj.model_dump()
-            elif isinstance(plan_obj, dict):
-                plan_dict = plan_obj
-            else:
-                plan_dict = json.loads(json.dumps(plan_obj, default=str))
+            options: List[str] = []
+            file_by_label: Dict[str, Path] = {}
+            for p in past_files[:50]:
+                try:
+                    md_text = read_md_file(p)
+                    title = extract_title_from_md(md_text, p.stem)
+                except Exception:
+                    title = p.stem
+                label = f"{title}  ·  {p.name}"
+                options.append(label)
+                file_by_label[label] = p
 
-            st.write("**Title:**", plan_dict.get("blog_title"))
-            cols = st.columns(3)
-            cols[0].write("**Audience:** " + str(plan_dict.get("audience")))
-            cols[1].write("**Tone:** " + str(plan_dict.get("tone")))
-            cols[2].write("**Blog kind:** " + str(plan_dict.get("blog_kind", "")))
+            selected_label = st.radio(
+                "Select a blog to load",
+                options=options,
+                index=0,
+                label_visibility="collapsed",
+            )
+            selected_md_file = file_by_label.get(selected_label)
 
-            tasks = plan_dict.get("tasks", [])
-            if tasks:
-                df = pd.DataFrame(
-                    [
-                        {
-                            "id": t.get("id"),
-                            "title": t.get("title"),
-                            "target_words": t.get("target_words"),
-                            "requires_research": t.get("requires_research"),
-                            "requires_citations": t.get("requires_citations"),
-                            "requires_code": t.get("requires_code"),
-                            "tags": ", ".join(t.get("tags") or []),
-                        }
-                        for t in tasks
-                    ]
-                ).sort_values("id")
-                st.dataframe(df, use_container_width=True, hide_index=True)
-
-                with st.expander("Task details"):
-                    st.json(tasks)
-
-    # --- Evidence tab ---
-    with tab_evidence:
-        st.subheader("Evidence")
-        evidence = out.get("evidence") or []
-        if not evidence:
-            st.info("No evidence returned (maybe closed_book mode or no Tavily key/results).")
-        else:
-            rows = []
-            for e in evidence:
-                if hasattr(e, "model_dump"):
-                    e = e.model_dump()
-                rows.append(
-                    {
-                        "title": e.get("title"),
-                        "published_at": e.get("published_at"),
-                        "source": e.get("source"),
-                        "url": e.get("url"),
+            if st.button("📂 Load selected blog"):
+                if selected_md_file:
+                    md_text = read_md_file(selected_md_file)
+                    st.session_state["last_out"] = {
+                        "plan": None,
+                        "evidence": [],
+                        "image_specs": [],
+                        "final": md_text,
                     }
-                )
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-    # --- Preview tab ---
-    with tab_preview:
-        st.subheader("Markdown Preview")
-        final_md = out.get("final") or ""
-        if not final_md:
-            st.warning("No final markdown found.")
-        else:
-            render_markdown_with_local_images(final_md)
-
-            plan_obj = out.get("plan")
-            if hasattr(plan_obj, "blog_title"):
-                blog_title = plan_obj.blog_title
-            elif isinstance(plan_obj, dict):
-                blog_title = plan_obj.get("blog_title", "blog")
-            else:
-                blog_title = extract_title_from_md(final_md, "blog")
-
-            md_filename = f"{safe_slug(blog_title)}.md"
-            st.download_button(
-                "⬇️ Download Markdown",
-                data=final_md.encode("utf-8"),
-                file_name=md_filename,
-                mime="text/markdown",
-            )
-
-            bundle = bundle_zip(final_md, md_filename, get_images_dir())
-            st.download_button(
-                "📦 Download Bundle (MD + images)",
-                data=bundle,
-                file_name=f"{safe_slug(blog_title)}_bundle.zip",
-                mime="application/zip",
-            )
-
-    # --- Images tab ---
-    with tab_images:
-        st.subheader("Images")
-        specs = out.get("image_specs") or []
-        images_dir = get_images_dir()
-
-        if not specs and not images_dir.exists():
-            st.info("No images generated for this blog.")
-        else:
-            if specs:
-                st.write("**Image plan:**")
-                # Normalize specs for display (may be dicts or ImageSpec objects)
-                display_specs = []
-                for s in specs:
-                    if hasattr(s, "model_dump"):
-                        display_specs.append(s.model_dump())
-                    else:
-                        display_specs.append(s)
-                st.json(display_specs)
-
-            if images_dir.exists():
-                files = [p for p in images_dir.iterdir() if p.is_file()]
-                if not files:
-                    st.warning("images/ exists but is empty.")
-                else:
-                    for p in sorted(files):
-                        st.image(str(p), caption=p.name, use_container_width=True)
-
-                z = images_zip(images_dir)
-                if z:
-                    st.download_button(
-                        "⬇️ Download Images (zip)",
-                        data=z,
-                        file_name="images.zip",
-                        mime="application/zip",
+                    st.session_state["topic_prefill"] = extract_title_from_md(
+                        md_text, selected_md_file.stem
                     )
 
-    # --- Logs tab ---
-    with tab_logs:
-        st.subheader("Logs")
-        all_logs = st.session_state.get("logs", [])
-        st.text_area(
-            "Event log",
-            value="\n\n".join(all_logs[-80:]),
-            height=520,
-        )
+    if "last_out" not in st.session_state:
+        st.session_state["last_out"] = None
 
-else:
-    st.info("Enter a topic and click **Generate Blog**.")
+    if "logs" not in st.session_state:
+        st.session_state["logs"] = []
+
+    tab_plan, tab_evidence, tab_preview, tab_images, tab_logs = st.tabs(
+        ["🧩 Plan", "🔎 Evidence", "📝 Markdown Preview", "🖼️ Images", "🧾 Logs"]
+    )
+
+    if run_btn:
+        if not topic.strip():
+            st.warning("Please enter a topic.")
+            st.stop()
+
+        st.session_state["logs"] = []
+
+        inputs: Dict[str, Any] = {
+            "topic": topic.strip(),
+            "mode": "",
+            "needs_research": False,
+            "queries": [],
+            "evidence": [],
+            "plan": None,
+            "as_of": as_of.isoformat(),
+            "recency_days": 7,
+            "sections": [],
+            "merged_md": "",
+            "md_with_placeholders": "",
+            "image_specs": [],
+            "final": "",
+        }
+
+        status = st.status("Running graph…", expanded=True)
+        progress_area = st.empty()
+
+        try:
+            for kind, node_name, state_snapshot in run_graph_once(app, inputs):
+                if kind == "update":
+                    status.write(f"➡️ Node: `{node_name}`")
+                    summary = extract_progress_summary(state_snapshot)
+                    progress_area.json(summary)
+                    log_entry = f"[update:{node_name}] {json.dumps(summary, default=str)}"
+                    st.session_state["logs"].append(log_entry)
+
+                elif kind == "final":
+                    st.session_state["last_out"] = state_snapshot
+                    status.update(label="✅ Done", state="complete", expanded=False)
+                    st.session_state["logs"].append("[final] Graph completed successfully.")
+
+        except Exception as exc:
+            status.update(label="❌ Error", state="error", expanded=True)
+            st.error(f"Graph execution failed: {exc}")
+            st.session_state["logs"].append(f"[ERROR] {exc}")
+
+    out = st.session_state.get("last_out")
+    if out:
+        with tab_plan:
+            st.subheader("Plan")
+            plan_obj = out.get("plan")
+            if not plan_obj:
+                st.info("No plan found in output.")
+            else:
+                if hasattr(plan_obj, "model_dump"):
+                    plan_dict = plan_obj.model_dump()
+                elif isinstance(plan_obj, dict):
+                    plan_dict = plan_obj
+                else:
+                    plan_dict = json.loads(json.dumps(plan_obj, default=str))
+
+                st.write("**Title:**", plan_dict.get("blog_title"))
+                cols = st.columns(3)
+                cols[0].write("**Audience:** " + str(plan_dict.get("audience")))
+                cols[1].write("**Tone:** " + str(plan_dict.get("tone")))
+                cols[2].write("**Blog kind:** " + str(plan_dict.get("blog_kind", "")))
+
+                tasks = plan_dict.get("tasks", [])
+                if tasks:
+                    df = pd.DataFrame(
+                        [
+                            {
+                                "id": t.get("id"),
+                                "title": t.get("title"),
+                                "target_words": t.get("target_words"),
+                                "requires_research": t.get("requires_research"),
+                                "requires_citations": t.get("requires_citations"),
+                                "requires_code": t.get("requires_code"),
+                                "tags": ", ".join(t.get("tags") or []),
+                            }
+                            for t in tasks
+                        ]
+                    ).sort_values("id")
+                    st.dataframe(df, use_container_width=True, hide_index=True)
+
+                    with st.expander("Task details"):
+                        st.json(tasks)
+
+        with tab_evidence:
+            st.subheader("Evidence")
+            evidence = out.get("evidence") or []
+            if not evidence:
+                st.info("No evidence returned (maybe closed_book mode or no Tavily key/results).")
+            else:
+                rows = []
+                for e in evidence:
+                    if hasattr(e, "model_dump"):
+                        e = e.model_dump()
+                    rows.append(
+                        {
+                            "title": e.get("title"),
+                            "published_at": e.get("published_at"),
+                            "source": e.get("source"),
+                            "url": e.get("url"),
+                        }
+                    )
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        with tab_preview:
+            st.subheader("Markdown Preview")
+            final_md = out.get("final") or ""
+            if not final_md:
+                st.warning("No final markdown found.")
+            else:
+                render_markdown_with_local_images(final_md)
+
+                plan_obj = out.get("plan")
+                if hasattr(plan_obj, "blog_title"):
+                    blog_title = plan_obj.blog_title
+                elif isinstance(plan_obj, dict):
+                    blog_title = plan_obj.get("blog_title", "blog")
+                else:
+                    blog_title = extract_title_from_md(final_md, "blog")
+
+                md_filename = f"{safe_slug(blog_title)}.md"
+                st.download_button(
+                    "⬇️ Download Markdown",
+                    data=final_md.encode("utf-8"),
+                    file_name=md_filename,
+                    mime="text/markdown",
+                )
+
+                bundle = bundle_zip(final_md, md_filename, get_images_dir())
+                st.download_button(
+                    "📦 Download Bundle (MD + images)",
+                    data=bundle,
+                    file_name=f"{safe_slug(blog_title)}_bundle.zip",
+                    mime="application/zip",
+                )
+
+        with tab_images:
+            st.subheader("Images")
+            specs = out.get("image_specs") or []
+            images_dir = get_images_dir()
+
+            if not specs and not images_dir.exists():
+                st.info("No images generated for this blog.")
+            else:
+                if specs:
+                    st.write("**Image plan:**")
+                    display_specs = [
+                        s.model_dump() if hasattr(s, "model_dump") else s for s in specs
+                    ]
+                    st.json(display_specs)
+
+                if images_dir.exists():
+                    files = [p for p in images_dir.iterdir() if p.is_file()]
+                    if not files:
+                        st.warning("images/ exists but is empty.")
+                    else:
+                        for p in sorted(files):
+                            st.image(str(p), caption=p.name, use_container_width=True)
+
+                    z = images_zip(images_dir)
+                    if z:
+                        st.download_button(
+                            "⬇️ Download Images (zip)",
+                            data=z,
+                            file_name="images.zip",
+                            mime="application/zip",
+                        )
+
+        with tab_logs:
+            st.subheader("Logs")
+            all_logs = st.session_state.get("logs", [])
+            st.text_area(
+                "Event log",
+                value="\n\n".join(all_logs[-80:]),
+                height=520,
+            )
+
+    else:
+        st.info("Enter a topic and click **Generate Blog**.")
+
+
+if __name__ == "__main__" or _has_streamlit_context():
+    render_app()

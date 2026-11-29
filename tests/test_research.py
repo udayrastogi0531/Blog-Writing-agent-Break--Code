@@ -1,0 +1,55 @@
+"""Tests for Tavily search client, URL normalization, ranking, and research fallback."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+import bwa_backend
+from bwa_backend import ProviderError, _tavily_search
+
+
+def test_tavily_search_uses_tavily_client_and_truncates(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly_test_key")
+
+    class FakeTavilyClient:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def search(self, **kwargs):
+            assert kwargs["max_results"] == 4
+            return {
+                "results": [
+                    {
+                        "title": "A" * 200,
+                        "url": "https://example.com/post",
+                        "content": "B" * 600,
+                        "published_date": "2026-11-20",
+                        "score": 0.92,
+                    },
+                    {"title": "Empty URL", "url": ""},
+                ]
+            }
+
+    monkeypatch.setattr("tavily.TavilyClient", FakeTavilyClient)
+    out = _tavily_search("langgraph", max_results=4)
+    assert len(out) == 1
+    assert len(out[0]["title"]) <= bwa_backend.MAX_RAW_TITLE_CHARS
+    assert len(out[0]["snippet"]) <= bwa_backend.MAX_RAW_SNIPPET_CHARS
+    assert out[0]["score"] == 0.92
+
+
+def test_tavily_search_wraps_client_errors_in_provider_error(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly_test_key")
+
+    class FailingClient:
+        def __init__(self, api_key):
+            pass
+
+        def search(self, **kwargs):
+            raise RuntimeError("401 Unauthorized")
+
+    monkeypatch.setattr("tavily.TavilyClient", FailingClient)
+    with pytest.raises(ProviderError) as exc_info:
+        _tavily_search("langgraph")
+    assert exc_info.value.provider == "tavily"

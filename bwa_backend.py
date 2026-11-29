@@ -603,15 +603,19 @@ def _tavily_search(query: str, max_results: int = MAX_TAVILY_RESULTS_PER_QUERY) 
 
     bounded_results = max(1, min(int(max_results), 5))
     try:
-        from langchain_community.tools.tavily_search import TavilySearchResults  # type: ignore
+        from tavily import TavilyClient
 
-        tool = TavilySearchResults(
+        client = TavilyClient(api_key=api_key)
+        response = client.search(
+            query=query,
             max_results=bounded_results,
-            tavily_api_key=api_key,
+            search_depth="basic",
+            include_answer=False,
+            timeout=30,
         )
-        results = tool.invoke({"query": query})
+        results = (response or {}).get("results") or []
         out: List[dict] = []
-        for r in results or []:
+        for r in results:
             url = (r.get("url") or "").strip()
             if not url:
                 continue
@@ -625,6 +629,7 @@ def _tavily_search(query: str, max_results: int = MAX_TAVILY_RESULTS_PER_QUERY) 
                     ),
                     "published_at": r.get("published_date") or r.get("published_at"),
                     "source": r.get("source"),
+                    "score": float(r.get("score") or 0.0),
                 }
             )
         return out

@@ -222,10 +222,11 @@ def _invoke_structured(schema: type[BaseModel], messages: List[BaseMessage], nod
         {"method": "function_calling"},
         {"method": "json_mode"},
     ]
+    active_llm = get_llm()
     last_exc: Optional[Exception] = None
     for idx, m_kwargs in enumerate(methods):
         try:
-            structured = llm.with_structured_output(schema, **m_kwargs)
+            structured = active_llm.with_structured_output(schema, **m_kwargs)
             return _invoke_groq(
                 structured,
                 messages,
@@ -352,18 +353,50 @@ _DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 _GROQ_MODEL = _strip_env_val(os.getenv("GROQ_MODEL")) or _DEFAULT_GROQ_MODEL
 _GROQ_API_KEY = _strip_env_val(os.getenv("GROQ_API_KEY"))
 
-if not _GROQ_API_KEY:
-    raise EnvironmentError(
-        "GROQ_API_KEY is not set. Add it to your .env file or environment."
+
+def validate_config() -> dict[str, Any]:
+    """
+    Inspect provider environment readiness without exposing secret values.
+    """
+    groq_key = _strip_env_val(os.getenv("GROQ_API_KEY"))
+    tavily_key = _strip_env_val(os.getenv("TAVILY_API_KEY"))
+    cf_account = _strip_env_val(os.getenv("CLOUDFLARE_ACCOUNT_ID"))
+    cf_token = _strip_env_val(os.getenv("CLOUDFLARE_API_TOKEN"))
+    model = _strip_env_val(os.getenv("GROQ_MODEL")) or _DEFAULT_GROQ_MODEL
+
+    return {
+        "groq_configured": bool(groq_key),
+        "tavily_configured": bool(tavily_key),
+        "cloudflare_configured": bool(cf_account and cf_token),
+        "groq_model": model,
+    }
+
+
+def _build_llm(api_key: Optional[str] = None, model: Optional[str] = None) -> ChatGroq:
+    resolved_key = _strip_env_val(api_key or os.getenv("GROQ_API_KEY"))
+    if not resolved_key:
+        raise ConfigurationError(
+            "GROQ_API_KEY is not set. Add it to your .env file or environment."
+        )
+    resolved_model = _strip_env_val(model or os.getenv("GROQ_MODEL")) or _DEFAULT_GROQ_MODEL
+    return ChatGroq(
+        model=resolved_model,
+        api_key=resolved_key,
+        temperature=0,
+        max_tokens=_MAX_COMPLETION_TOKENS,
+        max_retries=2,
     )
 
-llm = ChatGroq(
-    model=_GROQ_MODEL,
-    api_key=_GROQ_API_KEY,
-    temperature=0,
-    max_tokens=_MAX_COMPLETION_TOKENS,
-    max_retries=2,
-)
+
+llm: Optional[ChatGroq] = _build_llm(_GROQ_API_KEY, _GROQ_MODEL) if _GROQ_API_KEY else None
+
+
+def get_llm() -> ChatGroq:
+    """Return the active ChatGroq instance, initializing lazily if needed."""
+    global llm
+    if llm is None:
+        llm = _build_llm()
+    return llm
 
 
 # -----------------------------
@@ -712,7 +745,7 @@ def worker_node(payload: dict) -> dict:
         evidence_text = "(none required for this section)"
 
     resp = _invoke_groq(
-        llm,
+        get_llm(),
         [
             SystemMessage(content=WORKER_SYSTEM),
             HumanMessage(

@@ -29,7 +29,8 @@ ENV/
 .ipynb_checkpoints/
 
 # ── Streamlit ───────────────────────────────────────────────────────────────────
-.streamlit/
+.streamlit/*
+!.streamlit/config.toml
 
 # ── Generated AI output (keep README.md) ───────────────────────────────────────
 # Generated markdown blogs (all .md except README.md at root)

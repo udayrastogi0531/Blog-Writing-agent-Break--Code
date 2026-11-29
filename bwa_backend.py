@@ -1141,6 +1141,24 @@ def _detect_image_extension(img_bytes: bytes) -> Optional[str]:
 _CF_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
+def _get_flux_steps() -> int:
+    """Return validated FLUX diffusion steps in range [1, 8] (default 4)."""
+    try:
+        steps = int(_strip_env_val(os.getenv("CLOUDFLARE_FLUX_STEPS")) or "4")
+    except ValueError:
+        steps = 4
+    return max(1, min(steps, 8))
+
+
+def _sanitize_image_prompt(prompt: str) -> str:
+    """Remove control chars, normalize whitespace, and enforce 2048-char API limit."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", (prompt or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        raise ValidationError("Image prompt must not be empty.")
+    return cleaned[:2048]
+
+
 def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
     """
     Generate an image via Cloudflare Workers AI (FLUX.1 schnell).
@@ -1167,8 +1185,8 @@ def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
         "Content-Type": "application/json",
     }
     payload = {
-        "prompt": prompt[:2048],  # API limit
-        "steps": 4,              # 1-8; 4 is the default and fast
+        "prompt": _sanitize_image_prompt(prompt),
+        "steps": _get_flux_steps(),
     }
 
     max_attempts = 3

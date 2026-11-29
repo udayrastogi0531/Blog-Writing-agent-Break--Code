@@ -11,8 +11,11 @@ from bwa_backend import (
     Plan,
     ProviderError,
     Task,
+    ValidationError,
     _cloudflare_generate_image_bytes,
     _detect_image_extension,
+    _get_flux_steps,
+    _sanitize_image_prompt,
     generate_and_place_images,
 )
 
@@ -100,3 +103,14 @@ def test_cloudflare_does_not_retry_401_and_hides_token(monkeypatch):
         _cloudflare_generate_image_bytes("diagram")
     assert calls["n"] == 1
     assert "super_secret_token_999" not in str(exc_info.value)
+
+
+def test_flux_steps_clamping_and_prompt_sanitization(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_FLUX_STEPS", "25")
+    assert _get_flux_steps() == 8
+    monkeypatch.setenv("CLOUDFLARE_FLUX_STEPS", "bad")
+    assert _get_flux_steps() == 4
+
+    assert _sanitize_image_prompt("line1\n\x00\tline2") == "line1 line2"
+    with pytest.raises(ValidationError):
+        _sanitize_image_prompt("   \n  ")

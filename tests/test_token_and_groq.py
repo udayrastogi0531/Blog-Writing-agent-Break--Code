@@ -52,3 +52,14 @@ def test_invoke_groq_records_actual_usage_metadata():
     assert stats["actual_input_tokens"] == 42
     assert stats["actual_output_tokens"] == 11
     assert stats["actual_total_tokens"] == 53
+
+
+def test_build_llm_reads_temperature_and_retries_from_env(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy_test_key")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("GROQ_TEMPERATURE", "0.35")
+    monkeypatch.setenv("GROQ_MAX_RETRIES", "4")
+    built = bwa_backend._build_llm()
+    assert built.model_name == "openai/gpt-oss-20b"
+    assert abs(built.temperature - 0.35) < 1e-6
+    assert built.max_retries == 4

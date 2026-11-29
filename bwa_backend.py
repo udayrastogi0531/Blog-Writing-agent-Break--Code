@@ -478,12 +478,29 @@ def _build_llm(api_key: Optional[str] = None, model: Optional[str] = None) -> Ch
             "GROQ_API_KEY is not set. Add it to your .env file or environment."
         )
     resolved_model = _strip_env_val(model or os.getenv("GROQ_MODEL")) or _DEFAULT_GROQ_MODEL
+    if resolved_model == "llama-3.3-70b-versatile":
+        logger.warning(
+            "GROQ_MODEL is set to %s; note that some local environments remap this model.",
+            resolved_model,
+        )
+    try:
+        temp = float(_strip_env_val(os.getenv("GROQ_TEMPERATURE")) or "0")
+    except ValueError:
+        temp = 0.0
+    temp = max(0.0, min(temp, 1.0))
+
+    try:
+        retries = int(_strip_env_val(os.getenv("GROQ_MAX_RETRIES")) or "2")
+    except ValueError:
+        retries = 2
+    retries = max(0, min(retries, 5))
+
     return ChatGroq(
         model=resolved_model,
         api_key=resolved_key,
-        temperature=0,
+        temperature=temp,
         max_tokens=_MAX_COMPLETION_TOKENS,
-        max_retries=2,
+        max_retries=retries,
     )
 
 

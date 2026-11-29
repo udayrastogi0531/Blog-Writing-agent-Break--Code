@@ -697,6 +697,30 @@ def _format_raw_results_compact(raw_items: List[dict]) -> str:
     return "\n".join(lines)
 
 
+def _rank_and_cap_raw_results(raw: List[dict], max_items: int = MAX_UNIQUE_RAW_RESULTS) -> List[dict]:
+    """Deduplicate by normalized URL, keep highest score/recency first, and cap."""
+    by_url: dict[str, dict] = {}
+    for item in raw:
+        norm = _normalize_url(item.get("url", ""))
+        if not norm:
+            continue
+        item_copy = dict(item)
+        item_copy["url"] = norm
+        existing = by_url.get(norm)
+        if existing is None or float(item_copy.get("score") or 0.0) > float(existing.get("score") or 0.0):
+            by_url[norm] = item_copy
+
+    ranked = sorted(
+        by_url.values(),
+        key=lambda r: (
+            float(r.get("score") or 0.0),
+            str(r.get("published_at") or "")[:10],
+        ),
+        reverse=True,
+    )
+    return ranked[:max_items]
+
+
 def research_node(state: State) -> dict:
     queries = (state.get("queries") or [])[:MAX_RESEARCH_QUERIES]
     raw: List[dict] = []
@@ -713,17 +737,7 @@ def research_node(state: State) -> dict:
     if errors:
         logger.warning("[research_node] some searches failed: %s", errors)
 
-    # Deduplicate by normalized URL and cap BEFORE sending to Groq so we never blow TPM
-    seen_urls: set[str] = set()
-    unique_raw: List[dict] = []
-    for item in raw:
-        norm = _normalize_url(item.get("url", ""))
-        if norm and norm not in seen_urls:
-            seen_urls.add(norm)
-            item["url"] = norm
-            unique_raw.append(item)
-        if len(unique_raw) >= MAX_UNIQUE_RAW_RESULTS:
-            break
+    unique_raw = _rank_and_cap_raw_results(raw, max_items=MAX_UNIQUE_RAW_RESULTS)
 
     if not unique_raw:
         return {"evidence": []}

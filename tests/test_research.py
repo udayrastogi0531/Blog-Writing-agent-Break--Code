@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import bwa_backend
-from bwa_backend import ProviderError, _normalize_url, _tavily_search
+from bwa_backend import ProviderError, _normalize_url, _rank_and_cap_raw_results, _tavily_search
 
 
 def test_tavily_search_uses_tavily_client_and_truncates(monkeypatch):
@@ -59,3 +59,14 @@ def test_normalize_url_strips_tracking_params_and_trailing_slash():
     u1 = _normalize_url("HTTPS://Example.com/blog/post/?utm_source=x&id=42&fbclid=abc#sec")
     u2 = _normalize_url("https://example.com/blog/post?id=42")
     assert u1 == u2 == "https://example.com/blog/post?id=42"
+
+
+def test_rank_and_cap_raw_results_prefers_higher_score_and_recency():
+    items = [
+        {"url": "https://a.com/1?utm_source=x", "score": 0.4, "published_at": "2026-11-01"},
+        {"url": "https://a.com/1", "score": 0.8, "published_at": "2026-11-01"},
+        {"url": "https://b.com/2", "score": 0.9, "published_at": "2026-11-10"},
+        {"url": "https://c.com/3", "score": 0.2, "published_at": "2026-11-20"},
+    ]
+    ranked = _rank_and_cap_raw_results(items, max_items=2)
+    assert [r["url"] for r in ranked] == ["https://b.com/2", "https://a.com/1"]

@@ -237,6 +237,15 @@ def extract_title_from_md(md: str, fallback: str) -> str:
     return fallback
 
 
+def compute_markdown_stats(md_text: str) -> Dict[str, int]:
+    """Compute word count, H2 section count, and estimated reading time in minutes."""
+    text = md_text or ""
+    words = len(re.findall(r"\b\w+\b", text))
+    sections = sum(1 for line in text.splitlines() if line.lstrip().startswith("## "))
+    reading_minutes = max(1, (words + 199) // 200) if words else 0
+    return {"words": words, "sections": sections, "reading_minutes": reading_minutes}
+
+
 def build_loaded_blog_state(md_path: Path) -> Dict[str, Any]:
     """Load markdown and optional .meta.json sidecar into a session output dict."""
     md_text = read_md_file(md_path)
@@ -442,7 +451,16 @@ def render_app() -> None:
             if not final_md:
                 st.warning("No final markdown found.")
             else:
+                stats = compute_markdown_stats(final_md)
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Words", stats["words"])
+                m2.metric("Sections", stats["sections"])
+                m3.metric("Est. Read Time", f"{stats['reading_minutes']} min")
+
                 render_markdown_with_local_images(final_md)
+
+                with st.expander("📋 Raw Markdown", expanded=False):
+                    st.code(final_md, language="markdown")
 
                 plan_obj = out.get("plan")
                 if hasattr(plan_obj, "blog_title"):

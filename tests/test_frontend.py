@@ -11,6 +11,7 @@ import bwa_frontend
 from bwa_frontend import (
     build_loaded_blog_state,
     bundle_zip,
+    compute_markdown_stats,
     extract_blog_image_paths,
     extract_progress_summary,
     extract_title_from_md,
@@ -110,3 +111,11 @@ def test_build_loaded_blog_state_restores_sidecar_and_handles_legacy(tmp_path):
 def test_format_node_label():
     assert "hybrid" in format_node_label("router", {"mode": "hybrid"})
     assert "3/5" in format_node_label("worker", {"sections_done": 3, "tasks": 5})
+
+
+def test_compute_markdown_stats():
+    md = "# T\n\n## One\n\n" + ("word " * 250) + "\n\n## Two\n\nMore words."
+    stats = compute_markdown_stats(md)
+    assert stats["sections"] == 2
+    assert stats["words"] >= 252
+    assert stats["reading_minutes"] == 2

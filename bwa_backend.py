@@ -791,6 +791,24 @@ Rules:
 """
 
 
+def _clean_section_markdown(raw_md: str, expected_title: str) -> str:
+    """
+    Strip accidental outer ```markdown ... ``` fences and ensure the section
+    begins with a level-2 heading (`## <expected_title>`).
+    """
+    text = (raw_md or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[0].lstrip().startswith("```") and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+
+    if not re.match(r"^#{1,3}\s+", text):
+        text = f"## {expected_title}\n\n{text}" if text else f"## {expected_title}"
+    elif text.startswith("# ") and not text.startswith("## "):
+        text = "#" + text  # normalize H1 section title to H2
+    return text
+
+
 def worker_node(payload: dict) -> dict:
     task = Task(**payload["task"])
     meta = payload.get("blog_meta") or {}
@@ -837,7 +855,7 @@ def worker_node(payload: dict) -> dict:
         expected_output_tokens=min(900, max(350, int(task.target_words * 2))),
     )
 
-    section_md = resp.content.strip()
+    section_md = _clean_section_markdown(resp.content, task.title)
     return {"sections": [(task.id, section_md)]}
 
 

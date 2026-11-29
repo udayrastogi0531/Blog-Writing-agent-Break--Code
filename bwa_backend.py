@@ -40,8 +40,28 @@ load_dotenv(override=False)
 
 
 # -----------------------------
-# 0) Token & Rate-Limit Controls (Free-tier Groq friendly)
+# 0) Exceptions, Token & Rate-Limit Controls (Free-tier Groq friendly)
 # -----------------------------
+class BlogWriterError(RuntimeError):
+    """Base exception for all Blog Writing Agent failures."""
+
+
+class ConfigurationError(BlogWriterError):
+    """Raised when a required environment variable or configuration is missing/invalid."""
+
+
+class ValidationError(BlogWriterError):
+    """Raised when user inputs or intermediate payloads fail validation."""
+
+
+class ProviderError(BlogWriterError):
+    """Raised when an external provider (Groq, Tavily, Cloudflare) fails."""
+
+    def __init__(self, provider: str, message: str) -> None:
+        self.provider = provider
+        super().__init__(f"[{provider}] {message}")
+
+
 MAX_RESEARCH_QUERIES = 4
 MAX_TAVILY_RESULTS_PER_QUERY = 4
 MAX_UNIQUE_RAW_RESULTS = 10
@@ -177,17 +197,18 @@ def _invoke_groq(runnable: Any, messages: List[BaseMessage], node_name: str, exp
                 req_match = re.search(r"Requested[:\s]+(\d+)", err_str)
                 lim_match = re.search(r"limit[:\s]+(\d+)", err_str, re.IGNORECASE)
                 if req_match and lim_match and int(req_match.group(1)) > int(lim_match.group(1)):
-                    raise RuntimeError(
+                    raise ProviderError(
+                        "groq",
                         f"[{node_name}] Request size ({req_match.group(1)} tokens) exceeds "
-                        f"Groq model TPM limit ({lim_match.group(1)}). Reduce prompt/input size."
+                        f"Groq model TPM limit ({lim_match.group(1)}). Reduce prompt/input size.",
                     ) from exc
                 wait_s = _extract_retry_after_seconds(err_str, attempt)
                 print(f"[{node_name}] Groq rate limit hit; retrying in {wait_s:.1f}s (attempt {attempt + 1}/{max_attempts})")
                 time.sleep(wait_s)
                 continue
-            raise RuntimeError(f"[{node_name}] Groq call failed: {exc}") from exc
+            raise ProviderError("groq", f"[{node_name}] Groq call failed: {exc}") from exc
 
-    raise RuntimeError(f"[{node_name}] Groq call failed after {max_attempts} attempts: {last_exc}")
+    raise ProviderError("groq", f"[{node_name}] Groq call failed after {max_attempts} attempts: {last_exc}")
 
 
 def _invoke_structured(schema: type[BaseModel], messages: List[BaseMessage], node_name: str, expected_output_tokens: int = 600) -> Any:
@@ -404,7 +425,7 @@ def _tavily_search(query: str, max_results: int = MAX_TAVILY_RESULTS_PER_QUERY) 
     """
     api_key = _strip_env_val(os.getenv("TAVILY_API_KEY"))
     if not api_key:
-        raise RuntimeError(
+        raise ConfigurationError(
             "TAVILY_API_KEY is not set. Add it to your .env file or environment."
         )
 
@@ -436,7 +457,7 @@ def _tavily_search(query: str, max_results: int = MAX_TAVILY_RESULTS_PER_QUERY) 
             )
         return out
     except Exception as exc:
-        raise RuntimeError(f"Tavily search failed for query '{query}': {exc}") from exc
+        raise ProviderError("tavily", f"Tavily search failed for query '{query}': {exc}") from exc
 
 
 def _iso_to_date(s: Optional[str]) -> Optional[date]:
@@ -859,11 +880,11 @@ def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
     api_token = _strip_env_val(os.getenv("CLOUDFLARE_API_TOKEN"))
 
     if not account_id:
-        raise RuntimeError(
+        raise ConfigurationError(
             "CLOUDFLARE_ACCOUNT_ID is not set. Add it to your .env file."
         )
     if not api_token:
-        raise RuntimeError(
+        raise ConfigurationError(
             "CLOUDFLARE_API_TOKEN is not set. Add it to your .env file."
         )
 
@@ -880,56 +901,52 @@ def _cloudflare_generate_image_bytes(prompt: str) -> bytes:
     try:
         resp = requests.post(url, json=payload, headers=headers, timeout=_CF_TIMEOUT)
     except requests.exceptions.Timeout:
-        raise RuntimeError(
-            f"Cloudflare image generation timed out after {_CF_TIMEOUT}s. "
-            "Check your network or try again."
+        raise ProviderError(
+            "cloudflare",
+            f"Image generation timed out after {_CF_TIMEOUT}s. Check your network or try again.",
         )
     except requests.exceptions.RequestException as exc:
-        raise RuntimeError(f"Cloudflare request error: {exc}") from exc
+        raise ProviderError("cloudflare", f"Request error: {exc}") from exc
 
     if not resp.ok:
-        raise RuntimeError(
-            f"Cloudflare API returned HTTP {resp.status_code}. "
-            f"Body (first 400 chars): {resp.text[:400]}"
+        raise ProviderError(
+            "cloudflare",
+            f"API returned HTTP {resp.status_code}. Body (first 400 chars): {resp.text[:400]}",
         )
 
     try:
         data = resp.json()
     except ValueError as exc:
-        raise RuntimeError(
-            f"Cloudflare returned non-JSON response (status {resp.status_code}). "
-            f"First 400 chars: {resp.text[:400]}"
+        raise ProviderError(
+            "cloudflare",
+            f"Returned non-JSON response (status {resp.status_code}). First 400 chars: {resp.text[:400]}",
         ) from exc
 
     if not data.get("success"):
         errors = data.get("errors") or []
-        raise RuntimeError(
-            f"Cloudflare API reported failure. Errors: {errors}"
-        )
+        raise ProviderError("cloudflare", f"API reported failure. Errors: {errors}")
 
     result = data.get("result") or {}
     b64_image = result.get("image")
 
     if not b64_image:
-        raise RuntimeError(
-            "Cloudflare returned success=true but 'result.image' is missing or empty. "
-            f"Full result keys: {list(result.keys())}"
+        raise ProviderError(
+            "cloudflare",
+            f"Returned success=true but 'result.image' is missing or empty. Keys: {list(result.keys())}",
         )
 
     try:
         img_bytes = base64.b64decode(b64_image)
     except Exception as exc:
-        raise RuntimeError(
-            f"Failed to base64-decode the image from Cloudflare: {exc}"
-        ) from exc
+        raise ProviderError("cloudflare", f"Failed to base64-decode image: {exc}") from exc
 
     is_png = img_bytes[:4] == b"\x89PNG"
     is_jpg = img_bytes[:2] == b"\xff\xd8"
     is_webp = img_bytes[8:12] == b"WEBP"
     if not (is_png or is_jpg or is_webp):
-        raise RuntimeError(
-            f"Cloudflare returned data that does not look like a valid image "
-            f"(first 16 bytes: {img_bytes[:16].hex()}). Generation may have failed."
+        raise ProviderError(
+            "cloudflare",
+            f"Data does not look like a valid image (first 16 bytes: {img_bytes[:16].hex()}).",
         )
 
     return img_bytes

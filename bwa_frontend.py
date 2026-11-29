@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import zipfile
 from datetime import date
 from io import BytesIO
@@ -127,6 +128,21 @@ def extract_progress_summary(state: Dict[str, Any]) -> dict:
         "images": len(state.get("image_specs") or []),
         "sections_done": len(state.get("sections") or []),
     }
+
+
+def format_node_label(node_name: str, summary: Dict[str, Any]) -> str:
+    """Map internal LangGraph node names to concise progress messages."""
+    if node_name == "router":
+        return f"🔀 Routed topic → `{summary.get('mode') or 'unknown'}`"
+    if node_name == "research":
+        return f"🔎 Researched web sources ({summary.get('evidence_count', 0)} items)"
+    if node_name == "orchestrator":
+        return f"🧠 Planned outline ({summary.get('tasks', 0)} sections)"
+    if node_name == "worker":
+        return f"✍️ Writing sections ({summary.get('sections_done', 0)}/{summary.get('tasks', '?')})"
+    if node_name == "reducer":
+        return f"🖼️ Assembled blog & processed {summary.get('images', 0)} image(s)"
+    return f"➡️ Node: `{node_name}`"
 
 
 # -----------------------------
@@ -336,20 +352,22 @@ def render_app() -> None:
 
         status = st.status("Running graph…", expanded=True)
         progress_area = st.empty()
+        started_at = time.perf_counter()
 
         try:
             for kind, node_name, state_snapshot in run_graph_once(app, inputs):
                 if kind == "update":
-                    status.write(f"➡️ Node: `{node_name}`")
                     summary = extract_progress_summary(state_snapshot)
+                    status.write(format_node_label(str(node_name), summary))
                     progress_area.json(summary)
                     log_entry = f"[update:{node_name}] {json.dumps(summary, default=str)}"
                     st.session_state["logs"].append(log_entry)
 
                 elif kind == "final":
+                    elapsed = time.perf_counter() - started_at
                     st.session_state["last_out"] = state_snapshot
-                    status.update(label="✅ Done", state="complete", expanded=False)
-                    st.session_state["logs"].append("[final] Graph completed successfully.")
+                    status.update(label=f"✅ Done ({elapsed:.1f}s)", state="complete", expanded=False)
+                    st.session_state["logs"].append(f"[final] Graph completed in {elapsed:.1f}s.")
 
         except Exception as exc:
             status.update(label="❌ Error", state="error", expanded=True)

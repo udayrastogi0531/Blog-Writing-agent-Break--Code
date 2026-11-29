@@ -16,7 +16,14 @@ import streamlit as st
 # -----------------------------
 # Import your compiled LangGraph app
 # -----------------------------
-from bwa_backend import app, get_images_dir, get_output_dir, load_blog_metadata, validate_config
+from bwa_backend import (
+    app,
+    get_images_dir,
+    get_output_dir,
+    get_token_stats,
+    load_blog_metadata,
+    validate_config,
+)
 from bwa_utils import safe_slug
 
 
@@ -244,6 +251,23 @@ def compute_markdown_stats(md_text: str) -> Dict[str, int]:
     sections = sum(1 for line in text.splitlines() if line.lstrip().startswith("## "))
     reading_minutes = max(1, (words + 199) // 200) if words else 0
     return {"words": words, "sections": sections, "reading_minutes": reading_minutes}
+
+
+def format_token_stats_rows(stats: Dict[str, Dict[str, int]]) -> List[Dict[str, Any]]:
+    """Convert backend per-node token stats into table rows for Logs tab."""
+    rows: List[Dict[str, Any]] = []
+    for node_name, vals in (stats or {}).items():
+        rows.append(
+            {
+                "node": node_name,
+                "input_chars": vals.get("input_chars", 0),
+                "est_input_tokens": vals.get("est_input_tokens", 0),
+                "actual_input_tokens": vals.get("actual_input_tokens"),
+                "actual_output_tokens": vals.get("actual_output_tokens"),
+                "actual_total_tokens": vals.get("actual_total_tokens"),
+            }
+        )
+    return rows
 
 
 def build_loaded_blog_state(md_path: Path) -> Dict[str, Any]:
@@ -530,10 +554,28 @@ def render_app() -> None:
 
         with tab_logs:
             st.subheader("Logs")
+            token_rows = format_token_stats_rows(get_token_stats())
+            if token_rows:
+                st.write("**Per-node token usage (latest run):**")
+                st.dataframe(pd.DataFrame(token_rows), use_container_width=True, hide_index=True)
+
             all_logs = st.session_state.get("logs", [])
+            log_text = "\n\n".join(all_logs[-80:])
+            c1, c2 = st.columns([1, 4])
+            if c1.button("🗑️ Clear logs"):
+                st.session_state["logs"] = []
+                st.rerun()
+            if log_text:
+                c2.download_button(
+                    "⬇️ Download Logs",
+                    data=log_text.encode("utf-8"),
+                    file_name="bwa_run_logs.txt",
+                    mime="text/plain",
+                )
+
             st.text_area(
                 "Event log",
-                value="\n\n".join(all_logs[-80:]),
+                value=log_text,
                 height=520,
             )
 

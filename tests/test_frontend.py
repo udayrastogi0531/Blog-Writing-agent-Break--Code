@@ -16,6 +16,7 @@ from bwa_frontend import (
     extract_progress_summary,
     extract_title_from_md,
     format_node_label,
+    format_token_stats_rows,
     run_graph_once,
 )
 
@@ -128,3 +129,12 @@ def test_list_past_blogs_excludes_readme(monkeypatch, tmp_path):
 
     found = bwa_frontend.list_past_blogs()
     assert [p.name for p in found] == ["first_post.md"]
+
+
+def test_format_token_stats_rows():
+    rows = format_token_stats_rows(
+        {"router": {"input_chars": 500, "est_input_tokens": 167, "actual_total_tokens": 220}}
+    )
+    assert len(rows) == 1
+    assert rows[0]["node"] == "router"
+    assert rows[0]["actual_total_tokens"] == 220
